@@ -153,6 +153,11 @@ func TestConfigureTxnCommit(t *testing.T) {
 	if !tx.onePC || !tx.async {
 		t.Fatalf("regular txn enables 1PC=%v async=%v, want both enabled", tx.onePC, tx.async)
 	}
+	pre := &fakeCommitTx{onePC: true, async: true}
+	configureTxnCommit(pre, statsCtx)
+	if pre.onePC || pre.async {
+		t.Fatalf("stats counter txn left preconfigured 1PC=%v async=%v, want both disabled", pre.onePC, pre.async)
+	}
 }
 
 func readTxnBool(tx *tikv.KVTxn, name string) bool {

@@ -85,13 +85,11 @@ func (tx *etcdTxn) gets(keys ...[]byte) [][]byte {
 		panic(fmt.Errorf("batch get with %d keys: %s", len(keys), err))
 	}
 	rs := make(map[string][]byte)
-	found := make(map[string]bool)
 	for _, res := range r.Txn().Responses {
 		for _, p := range res.GetResponseRange().Kvs {
 			k := string(p.Key)
 			tx.observed[k] = p.ModRevision
 			rs[k] = p.Value
-			found[k] = true
 		}
 	}
 	values := make([][]byte, len(keys))
@@ -101,8 +99,9 @@ func (tx *etcdTxn) gets(keys ...[]byte) [][]byte {
 			values[i] = v
 			continue
 		}
-		values[i] = rs[k]
-		if !found[k] {
+		var found bool
+		values[i], found = rs[k]
+		if !found {
 			tx.observed[k] = 0
 		}
 	}

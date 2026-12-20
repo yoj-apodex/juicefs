@@ -155,3 +155,23 @@ func TestHandleSysMountArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestParseStatsFlushPeriodOverflow(t *testing.T) {
+	cases := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"25h", 25 * time.Hour},
+		{"100000000000h", 24 * time.Hour},
+		{"1e18", 24 * time.Hour},
+		{"999999999999999999999", 24 * time.Hour},
+		{"2m", 2 * time.Minute},
+		{"abc", 0},
+		{"0", 0},
+	}
+	for _, tc := range cases {
+		if got := parseStatsFlushPeriod(tc.in); got != tc.want {
+			t.Fatalf("parseStatsFlushPeriod(%q) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}

@@ -328,7 +328,7 @@ func metaFlags() []cli.Flag {
 		&cli.StringFlag{
 			Name:  "stats-flush-period",
 			Value: "1s",
-			Usage: "interval to flush volume usage counters (SQL/TKV only; Redis ignores); <1s clamps to 1s, >60s warns; larger values reduce metadata write conflicts on shared keys",
+			Usage: "interval to flush volume usage counters (SQL/TKV only; Redis ignores); <1s clamps to 1s, >60s warns, >24h clamps to 24h; larger values reduce metadata write conflicts on shared keys",
 		},
 		&cli.BoolFlag{
 			Name:  "sort-dir",

@@ -1014,25 +1014,26 @@ func (m *baseMeta) refresh(ctx Context) {
 		} else { // use default value
 			utils.SleepWithJitter(time.Second * 12)
 		}
-		if m.umounting.Load() {
+		if ctx.Canceled() || m.umounting.Load() {
 			return
 		}
 		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 && !m.localStatsSession.Load() {
 			if !m.lockReviveBefore(time.Now().Add(statsFlushTimeout)) {
-				if m.umounting.Load() {
-					return
-				}
-				if ctx.Canceled() {
+				if m.umounting.Load() || ctx.Canceled() {
 					return
 				}
 				continue
 			}
-			if m.umounting.Load() {
+			if m.umounting.Load() || ctx.Canceled() {
 				m.unlockRevive()
 				return
 			}
 			if err := m.en.doRefreshSession(); err != nil {
-				logger.Errorf("Refresh session %d: %s", m.sid, err)
+				if ctx.Canceled() {
+					logger.Debugf("Refresh session %d interrupted: %s", m.sid, err)
+				} else {
+					logger.Errorf("Refresh session %d: %s", m.sid, err)
+				}
 			}
 			m.unlockRevive()
 		}

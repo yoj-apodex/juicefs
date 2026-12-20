@@ -48,6 +48,48 @@ import (
 	"github.com/juicedata/juicefs/pkg/vfs"
 )
 
+func parseStatsFlushPeriod(s string) time.Duration {
+	d := utils.Duration(s)
+	if d != 0 {
+		return d
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" || s == "0s" {
+		return 0
+	}
+	i := 0
+	for i < len(s) && (s[i] == '+' || s[i] == '-' || s[i] == '.' || (s[i] >= '0' && s[i] <= '9') || s[i] == 'e' || s[i] == 'E') {
+		i++
+	}
+	num, unit := s[:i], s[i:]
+	v, err := strconv.ParseFloat(num, 64)
+	if err != nil {
+		return 0
+	}
+	seconds := v
+	switch unit {
+	case "", "s":
+	case "ms":
+		seconds = v / 1e3
+	case "us", "µs", "μs":
+		seconds = v / 1e6
+	case "ns":
+		seconds = v / 1e9
+	case "m":
+		seconds = v * 60
+	case "h":
+		seconds = v * 3600
+	case "d":
+		seconds = v * 86400
+	default:
+		return 0
+	}
+	if seconds > (24 * time.Hour).Seconds() {
+		return 24 * time.Hour
+	}
+	return 0
+}
+
 func cmdMount() *cli.Command {
 	return &cli.Command{
 		Name:      "mount",
@@ -345,7 +387,7 @@ func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
 	conf.MountPoint = mp
 	conf.Subdir = c.String("subdir")
 	conf.SkipDirMtime = utils.Duration(c.String("skip-dir-mtime"))
-	conf.StatsFlushPeriod = utils.Duration(c.String("stats-flush-period"))
+	conf.StatsFlushPeriod = parseStatsFlushPeriod(c.String("stats-flush-period"))
 	conf.Sid, _ = strconv.ParseUint(os.Getenv("_JFS_META_SID"), 10, 64)
 	conf.SortDir = c.Bool("sort-dir")
 	conf.FastStatfs = c.Bool("fast-statfs")
