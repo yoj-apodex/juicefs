@@ -1010,7 +1010,7 @@ func (m *baseMeta) CloseSession() error {
 	m.umounting = true
 	m.sesMu.Unlock()
 	var err error
-	if m.sid > 0 {
+	if m.sid > 0 && !m.conf.ReadOnly {
 		err = m.en.doCleanStaleSession(m.sid)
 	}
 	if m.sessCtx != nil {

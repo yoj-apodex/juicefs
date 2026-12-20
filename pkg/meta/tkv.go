@@ -712,6 +712,11 @@ func (m *kvMeta) cleanupStatsAck() error {
 			if len(key) != 11 { // "XFC" + 8-byte sid
 				continue
 			}
+			raw := tx.get(key)
+			if raw == nil || m.parseInt64(raw) > cutoff {
+				// The session revived and cleared its tombstone after the scan.
+				continue
+			}
 			sid := binary.BigEndian.Uint64(key[3:])
 			tx.delete(m.statsAckKey(sid, usedSpace))
 			tx.delete(m.statsAckKey(sid, totalInodes))
@@ -763,19 +768,16 @@ func (m *kvMeta) doFlushStats() {
 }
 
 func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
-	if !m.getFormat().ChangeLog {
-		if err := m.setValue(m.sessionKey(m.sid), m.packInt64(m.expireTime())); err != nil {
-			return fmt.Errorf("new session: %s", err)
-		}
-		if err := m.setValue(m.sessionInfoKey(m.sid), sinfo); err != nil {
-			return fmt.Errorf("new session: %s", err)
-		}
-		return nil
-	}
+	changeLog := m.getFormat().ChangeLog
 	err := m.txn(Background(), func(tx *kvTxn) error {
 		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
 		tx.set(m.sessionInfoKey(m.sid), sinfo)
-		m.genLog(tx, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, m.expireTime(), logEncode(sinfo))
+		// A restarted mount may reuse its sid via _JFS_META_SID; drop any
+		// stale tombstone so it cannot later reclaim this live session's ack.
+		tx.delete(m.statsAckTombstoneKey(m.sid))
+		if changeLog {
+			m.genLog(tx, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, m.expireTime(), logEncode(sinfo))
+		}
 		return nil
 	})
 	if err != nil {
@@ -872,7 +874,10 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	}
-	selfClose := sid == m.statsAckSid() && m.umounting
+	m.sesMu.Lock()
+	umounting := m.umounting
+	m.sesMu.Unlock()
+	selfClose := sid == m.statsAckSid() && umounting
 	return m.txn(ctx, func(tx *kvTxn) error {
 		tx.delete(m.sessionKey(sid))
 		tx.delete(m.legacySessionKey(sid))

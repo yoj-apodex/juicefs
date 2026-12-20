@@ -419,6 +419,7 @@ func TestStatsFlushAckKeysCleanedOnSessionClose(t *testing.T) {
 		{"recorded session", 42, false},
 		{"unrecorded session", 0, false},
 		{"read-only session", 0, true},
+		{"read-only session with sid", 42, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := DefaultConf()
@@ -495,6 +496,22 @@ func TestStatsFlushStaleAckReclaimedAfterGrace(t *testing.T) {
 		if v, err := km.get(key); err != nil || v != nil {
 			t.Fatalf("key %q after grace cleanup = %v, err %v, want deleted", key, v, err)
 		}
+	}
+}
+
+func TestStatsFlushNewSessionClearsTombstone(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 93
+	tomb := km.statsAckTombstoneKey(km.sid)
+	if err := km.setValue(tomb, km.packInt64(time.Now().Unix())); err != nil {
+		t.Fatalf("set tombstone: %s", err)
+	}
+	if err := km.doNewSession([]byte("{}"), true); err != nil {
+		t.Fatalf("new session update: %s", err)
+	}
+	if v, err := km.get(tomb); err != nil || v != nil {
+		t.Fatalf("tombstone after doNewSession(update) = %v, err %v, want deleted", v, err)
 	}
 }
 
