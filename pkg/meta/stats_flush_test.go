@@ -412,31 +412,39 @@ func TestStatsFlushIdempotentAfterAmbiguousCommit(t *testing.T) {
 
 func TestStatsFlushAckKeysCleanedOnSessionClose(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		sid  uint64
+		name     string
+		sid      uint64
+		readOnly bool
 	}{
-		{"recorded session", 42},
-		{"unrecorded session", 0},
+		{"recorded session", 42, false},
+		{"unrecorded session", 0, false},
+		{"read-only session", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := DefaultConf()
 			_, km := newStatsFlushTestMeta(t, conf)
 			km.sid = tc.sid
+			km.conf.ReadOnly = tc.readOnly
 			ackSid := km.statsAckSid()
 			if ackSid == 0 {
 				t.Fatal("statsAckSid must not be zero")
 			}
 			spaceAck := km.statsAckKey(ackSid, usedSpace)
 			inodesAck := km.statsAckKey(ackSid, totalInodes)
-			if err := km.setValue(spaceAck, packCounter(1)); err != nil {
-				t.Fatalf("set space ack: %s", err)
-			}
-			if err := km.setValue(inodesAck, packCounter(2)); err != nil {
-				t.Fatalf("set inodes ack: %s", err)
+			if !tc.readOnly {
+				if err := km.setValue(spaceAck, packCounter(1)); err != nil {
+					t.Fatalf("set space ack: %s", err)
+				}
+				if err := km.setValue(inodesAck, packCounter(2)); err != nil {
+					t.Fatalf("set inodes ack: %s", err)
+				}
 			}
 
 			if err := km.CloseSession(); err != nil {
 				t.Fatalf("close session: %s", err)
+			}
+			if tc.readOnly {
+				return
 			}
 			for _, key := range [][]byte{spaceAck, inodesAck} {
 				if v, err := km.get(key); err != nil || v != nil {
@@ -460,6 +468,48 @@ func TestStatsFlushStaleCleanupKeepsAckKeys(t *testing.T) {
 		t.Fatalf("clean stale session: %s", err)
 	}
 	if v, err := km.get(spaceAck); err != nil || v == nil {
-		t.Fatalf("ack key after stale cleanup = %v, err %v, want preserved until CloseSession", v, err)
+		t.Fatalf("ack key after stale cleanup = %v, err %v, want preserved for grace period", v, err)
+	}
+	if v, err := km.get(km.statsAckTombstoneKey(sid)); err != nil || v == nil {
+		t.Fatalf("stale ack tombstone = %v, err %v, want recorded", v, err)
+	}
+}
+
+func TestStatsFlushStaleAckReclaimedAfterGrace(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(78)
+	spaceAck := km.statsAckKey(sid, usedSpace)
+	tomb := km.statsAckTombstoneKey(sid)
+	if err := km.setValue(spaceAck, packCounter(1)); err != nil {
+		t.Fatalf("set space ack: %s", err)
+	}
+	if err := km.setValue(tomb, km.packInt64(time.Now().Add(-statsAckStaleGrace-time.Hour).Unix())); err != nil {
+		t.Fatalf("set tombstone: %s", err)
+	}
+
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("cleanup stats ack: %s", err)
+	}
+	for _, key := range [][]byte{spaceAck, tomb} {
+		if v, err := km.get(key); err != nil || v != nil {
+			t.Fatalf("key %q after grace cleanup = %v, err %v, want deleted", key, v, err)
+		}
+	}
+}
+
+func TestStatsFlushRefreshClearsStaleTombstone(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 91
+	tomb := km.statsAckTombstoneKey(km.sid)
+	if err := km.setValue(tomb, km.packInt64(time.Now().Unix())); err != nil {
+		t.Fatalf("set tombstone: %s", err)
+	}
+	if err := km.doRefreshSession(); err != nil {
+		t.Fatalf("refresh session: %s", err)
+	}
+	if v, err := km.get(tomb); err != nil || v != nil {
+		t.Fatalf("tombstone after session revival = %v, err %v, want deleted", v, err)
 	}
 }

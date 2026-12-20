@@ -997,6 +997,11 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 		}
 		logger.Infof("clean up stale session %d %+v: %v", sid, s.SessionInfo, m.en.doCleanStaleSession(sid))
 	}
+	if cleaner, ok := m.en.(interface{ cleanupStatsAck() error }); ok {
+		if err := cleaner.cleanupStatsAck(); err != nil {
+			logger.Warnf("cleanup stats ack keys: %s", err)
+		}
+	}
 }
 
 func (m *baseMeta) CloseSession() error {
@@ -1012,11 +1017,13 @@ func (m *baseMeta) CloseSession() error {
 		m.sessCtx.Cancel()
 	}
 	m.sessWG.Wait()
-	if cleaner, ok := m.en.(interface{ deleteStatsAck() error }); ok {
-		if cleanErr := cleaner.deleteStatsAck(); cleanErr != nil {
-			logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
-			if err == nil {
-				err = cleanErr
+	if !m.conf.ReadOnly {
+		if cleaner, ok := m.en.(interface{ deleteStatsAck() error }); ok {
+			if cleanErr := cleaner.deleteStatsAck(); cleanErr != nil {
+				logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
+				if err == nil {
+					err = cleanErr
+				}
 			}
 		}
 	}

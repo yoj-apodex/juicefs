@@ -669,6 +669,12 @@ func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
 	return m.fmtKey("XFL", name, sid)
 }
 
+// statsAckTombstoneKey marks a stale-cleaned session whose ack keys are kept
+// for a grace period so a revived session can retry safely.
+func (m *kvMeta) statsAckTombstoneKey(sid uint64) []byte {
+	return m.fmtKey("XFC", sid)
+}
+
 func (m *kvMeta) statsAckSid() uint64 {
 	if m.sid > 0 {
 		return m.sid
@@ -677,8 +683,42 @@ func (m *kvMeta) statsAckSid() uint64 {
 }
 
 func (m *kvMeta) deleteStatsAck() error {
+	if m.conf.ReadOnly {
+		return nil
+	}
 	sid := m.statsAckSid()
 	return m.deleteKeys(m.statsAckKey(sid, usedSpace), m.statsAckKey(sid, totalInodes))
+}
+
+// statsAckStaleGrace is how long ack keys stay after stale-session cleanup
+// before cleanupStatsAck reclaims them. It must exceed the lifetime of an
+// in-flight pending flush retry.
+var statsAckStaleGrace = 24 * time.Hour
+
+func (m *kvMeta) cleanupStatsAck() error {
+	if m.conf.ReadOnly {
+		return nil
+	}
+	cutoff := time.Now().Add(-statsAckStaleGrace).Unix()
+	vals, err := m.scanValues(Background(), m.fmtKey("XFC"), -1, func(k, v []byte) bool {
+		return m.parseInt64(v) <= cutoff
+	})
+	if err != nil || len(vals) == 0 {
+		return err
+	}
+	return m.txn(Background(), func(tx *kvTxn) error {
+		for k := range vals {
+			key := []byte(k)
+			if len(key) != 11 { // "XFC" + 8-byte sid
+				continue
+			}
+			sid := binary.BigEndian.Uint64(key[3:])
+			tx.delete(m.statsAckKey(sid, usedSpace))
+			tx.delete(m.statsAckKey(sid, totalInodes))
+			tx.delete(key)
+		}
+		return nil
+	})
 }
 
 func (m *kvMeta) doFlushStats() {
@@ -750,6 +790,7 @@ func (m *kvMeta) doRefreshSession() error {
 		if buf == nil {
 			logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
 			tx.set(m.sessionInfoKey(m.sid), m.currentSessionInfo())
+			tx.delete(m.statsAckTombstoneKey(m.sid))
 		}
 		expire := m.expireTime()
 		tx.set(m.sessionKey(m.sid), m.packInt64(expire))
@@ -830,18 +871,22 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
-	} else {
-		if !m.getFormat().ChangeLog {
-			return m.deleteKeys(m.sessionKey(sid), m.legacySessionKey(sid), m.sessionInfoKey(sid))
-		}
-		return m.txn(ctx, func(tx *kvTxn) error {
-			tx.delete(m.sessionKey(sid))
-			tx.delete(m.legacySessionKey(sid))
-			tx.delete(m.sessionInfoKey(sid))
-			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
-			return nil
-		})
 	}
+	selfClose := sid == m.statsAckSid() && m.umounting
+	return m.txn(ctx, func(tx *kvTxn) error {
+		tx.delete(m.sessionKey(sid))
+		tx.delete(m.legacySessionKey(sid))
+		tx.delete(m.sessionInfoKey(sid))
+		if !selfClose {
+			// Keep any ack key (including one written concurrently after this
+			// cleanup) until cleanupStatsAck reclaims it after the grace period.
+			tx.set(m.statsAckTombstoneKey(sid), m.packInt64(time.Now().Unix()))
+		}
+		if m.getFormat().ChangeLog {
+			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
+		}
+		return nil
+	})
 }
 
 func (m *kvMeta) doFindStaleSessions(limit int) ([]uint64, error) {
