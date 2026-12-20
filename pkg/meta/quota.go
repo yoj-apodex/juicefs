@@ -306,6 +306,15 @@ func (m *baseMeta) unlockStats() {
 	<-m.fsStatsLock
 }
 
+func (m *baseMeta) tryLockStats() bool {
+	select {
+	case m.fsStatsLock <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 // lockStatsBefore waits for fsStatsLock until deadline. It returns false if
 // the deadline expires first, so shutdown cannot be blocked by a stuck
 // background flush.
@@ -334,8 +343,8 @@ func (m *baseMeta) doFlushStats() {
 
 func (m *baseMeta) doFlushStatsCtx(ctx Context) {
 	m.lockStats()
-	if f, ok := m.en.(interface{ doFlushStatsCtx(Context) }); ok {
-		f.doFlushStatsCtx(ctx)
+	if f, ok := m.en.(interface{ flushStatsCtx(Context) }); ok {
+		f.flushStatsCtx(ctx)
 	} else {
 		m.en.doFlushStats()
 	}

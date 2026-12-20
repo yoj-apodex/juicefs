@@ -291,8 +291,7 @@ type baseMeta struct {
 	symlinks     *symlinkCache
 	msgCallbacks *msgCallbacks
 	reloadCb     []func(*Format)
-	umounting    bool
-	sesMu        sync.Mutex
+	umounting    atomic.Bool
 	aclCache     aclAPI.Cache
 
 	sessCtx Context
@@ -944,18 +943,22 @@ func (m *baseMeta) refresh(ctx Context) {
 		} else { // use default value
 			utils.SleepWithJitter(time.Second * 12)
 		}
-		m.sesMu.Lock()
-		if m.umounting {
-			m.sesMu.Unlock()
+		if m.umounting.Load() {
 			return
 		}
 		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
 			if err := m.en.doRefreshSession(); err != nil {
 				logger.Errorf("Refresh session %d: %s", m.sid, err)
 			}
+			if m.umounting.Load() {
+				// A refresh may have revived the session while CloseSession was
+				// cleaning it up; remove the revived row before returning.
+				if err := m.en.doCleanStaleSession(m.sid); err != nil {
+					logger.Warnf("Clean session %d after refresh: %s", m.sid, err)
+				}
+				return
+			}
 		}
-		m.sesMu.Unlock()
-
 		m.reloadFormat()
 
 		if v, err := m.en.getCounter(usedSpace); err == nil {
@@ -1007,9 +1010,7 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 
 func (m *baseMeta) CloseSession() error {
 	deadline := time.Now().Add(statsFlushShutdownBudget)
-	m.sesMu.Lock()
-	m.umounting = true
-	m.sesMu.Unlock()
+	m.umounting.Store(true)
 	if m.sessCtx != nil {
 		m.sessCtx.Cancel()
 	}

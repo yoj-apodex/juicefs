@@ -65,6 +65,10 @@ func (tx *badgerTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *badgerTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
+	tx.scanLimited(begin, end, keysOnly, 0, handler)
+}
+
+func (tx *badgerTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
 	var prefix bool
 	options := badger.IteratorOptions{}
 	if keysOnly {
@@ -82,7 +86,11 @@ func (tx *badgerTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []
 		it.Seek(begin)
 	}
 	defer it.Close()
+	var n int
 	for ; it.Valid(); it.Next() {
+		if limit > 0 && n >= limit {
+			break
+		}
 		item := it.Item()
 		if !prefix && bytes.Compare(item.Key(), end) >= 0 {
 			break
@@ -95,10 +103,12 @@ func (tx *badgerTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []
 				panic(err)
 			}
 		}
+		n++
 		if !handler(item.KeyCopy(nil), value) {
 			break
 		}
 	}
+	return n
 }
 
 func (tx *badgerTxn) exist(prefix []byte) bool {

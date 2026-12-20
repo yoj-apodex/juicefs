@@ -85,17 +85,27 @@ func (tx *memTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *memTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
+	tx.scanLimited(begin, end, keysOnly, 0, handler)
+}
+
+func (tx *memTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
 	tx.store.Lock()
 	defer tx.store.Unlock()
+	var n int
 	tx.store.items.AscendGreaterOrEqual(&kvItem{key: string(begin)}, func(i btree.Item) bool {
+		if limit > 0 && n >= limit {
+			return false
+		}
 		it := i.(*kvItem)
 		key := []byte(it.key)
 		if bytes.Compare(key, end) >= 0 {
 			return false
 		}
 		tx.observed[it.key] = it.ver
+		n++
 		return handler(key, it.value)
 	})
+	return n
 }
 
 func nextKey(key []byte) []byte {

@@ -56,6 +56,12 @@ func (tx *prefixTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []
 	})
 }
 
+func (tx *prefixTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
+	return tx.kvTxn.scanLimited(tx.realKey(begin), tx.realKey(end), keysOnly, limit, func(k, v []byte) bool {
+		return handler(tx.origKey(k), v)
+	})
+}
+
 type prefixIterator struct {
 	kvIterator
 	prefix []byte
