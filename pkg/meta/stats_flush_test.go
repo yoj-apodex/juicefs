@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2475,4 +2477,132 @@ func TestStatsFlushRefreshKeepsUnappliedPending(t *testing.T) {
 			t.Fatalf("counter after applied revival = %d, err %v, want 4096 (no double count)", v, err)
 		}
 	})
+}
+
+type failIncrStatsClient struct {
+	tkvClient
+	fail atomic.Bool
+}
+
+func (f *failIncrStatsClient) txn(ctx context.Context, fn func(*kvTxn) error, retry int) error {
+	if name, _ := ctx.Value(txMethodKey{}).(string); strings.HasPrefix(name, "incrStatsCounter:") && f.fail.Load() {
+		return errors.New("injected stats flush failure")
+	}
+	return f.tkvClient.txn(ctx, fn, retry)
+}
+
+func TestStatsFlushCloseKeepsAckWhilePending(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	base := km.client
+	uncertain := &uncertainClient{tkvClient: base, memClient: base}
+	km.client = uncertain
+	km.updateStats(4096, 0)
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("after ambiguous commit: counter=%d err=%v want 4096", v, err)
+	}
+	if km.statsSpacePending != 4096 || km.statsSpaceToken == 0 {
+		t.Fatalf("pending=%d token=%d, want retained", km.statsSpacePending, km.statsSpaceToken)
+	}
+	ackKey := km.statsAckKey(km.statsAckSid(), usedSpace)
+	if v, err := km.get(ackKey); err != nil || len(v) == 0 {
+		t.Fatalf("ack key before close = %v err=%v, want present", v, err)
+	}
+
+	fail := &failIncrStatsClient{tkvClient: base}
+	fail.fail.Store(true)
+	km.client = fail
+	if err := km.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if km.statsSpacePending != 4096 {
+		t.Fatalf("pending after close = %d, want 4096", km.statsSpacePending)
+	}
+	if v, err := km.get(ackKey); err != nil || len(v) == 0 {
+		t.Fatalf("ack key after failed close flush = %v err=%v, want preserved", v, err)
+	}
+
+	fail.fail.Store(false)
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after recovery flush = %d err=%v, want 4096 (no double count)", v, err)
+	}
+}
+
+func TestStatsFlushCloseSessionWaitGroupReusableAfterTimeout(t *testing.T) {
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 20 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	b := newFakeFlushBase(&idleCloseEngine{})
+	b.sessCtx = Background()
+	b.sessWG.Add(1)
+	if err := b.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	// The stuck worker finishes and a new session reuses the same meta.
+	b.sessWG.Done()
+	b.sessWG.Add(3)
+	// Give an abandoned Wait a chance to observe the reuse (it panics on
+	// sync.WaitGroup).
+	time.Sleep(20 * time.Millisecond)
+	b.sessWG.Done()
+	b.sessWG.Done()
+	b.sessWG.Done()
+	b.sessWG.Wait()
+}
+
+type cleanupConflictClient struct {
+	tkvClient
+	calls atomic.Int64
+}
+
+func (c *cleanupConflictClient) shouldRetry(error) bool { return true }
+
+func (c *cleanupConflictClient) txn(ctx context.Context, fn func(*kvTxn) error, retry int) error {
+	if c.calls.Add(1) == 1 {
+		return c.tkvClient.txn(ctx, fn, retry)
+	}
+	return errors.New("write conflict: injected")
+}
+
+func TestStatsFlushCleanupTransactionsBounded(t *testing.T) {
+	oldRetries := statsFlushRetries
+	oldTimeout := statsFlushTimeout
+	statsFlushRetries = 2
+	statsFlushTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		statsFlushRetries = oldRetries
+		statsFlushTimeout = oldTimeout
+	})
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	old := time.Now().Add(-statsAckStaleGrace - time.Hour).Unix()
+	for i := 0; i < 12; i++ {
+		sid := uint64(600 + i)
+		if err := km.setValue(km.statsAckKey(sid, usedSpace), packCounter(1)); err != nil {
+			t.Fatalf("set ack %d: %s", sid, err)
+		}
+		setTestTombstone(t, km, sid, old)
+	}
+	client := &cleanupConflictClient{tkvClient: km.client}
+	km.client = client
+
+	done := make(chan error, 1)
+	go func() { done <- km.cleanupStatsAck() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cleanupStatsAck = nil, want injected write conflict")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanupStatsAck did not return within timeout; cleanup retries unbounded")
+	}
+	if got, want := client.calls.Load(), int64(statsFlushRetries+1); got > want {
+		t.Fatalf("cleanup txn calls = %d, want <= %d (one scan + statsFlushRetries)", got, want)
+	}
 }

@@ -853,14 +853,16 @@ func cursorAfter(key []byte) []byte {
 // scanRange visits at most fetchLimit keys in [start, end), returning all keys
 // accepted by filter and the cursor after the last visited key (nil when the
 // range end was reached). The backend never fetches more than fetchLimit keys.
-func (m *kvMeta) scanRange(ctx context.Context, prefix, end, start []byte, fetchLimit int, keysOnly bool, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
+func (m *kvMeta) scanRange(ctx Context, prefix, end, start []byte, fetchLimit int, keysOnly bool, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
 	if len(start) == 0 {
 		start = prefix
 	}
 	var values map[string][]byte
 	var last []byte
 	var visited int
-	err := m.client.txn(ctx, func(tx *kvTxn) error {
+	tctx := WrapWithTimeout(ctx, statsFlushTimeout)
+	defer tctx.Cancel()
+	err := m.client.txn(tctx, func(tx *kvTxn) error {
 		// Reset on every callback invocation: FDB may retry the closure.
 		values = make(map[string][]byte)
 		last = nil
@@ -903,24 +905,42 @@ func (m *kvMeta) loadStatsCursor(name string, prefix []byte) []byte {
 	return v
 }
 
-func (m *kvMeta) saveStatsCursor(name string, cursor []byte) {
+func (m *kvMeta) saveStatsCursor(ctx Context, name string, cursor []byte) {
 	key := m.statsCursorKey(name)
-	if len(cursor) == 0 {
-		if err := m.txn(Background(), func(tx *kvTxn) error {
+	err := m.cleanupTxn(ctx, func(tx *kvTxn) error {
+		if len(cursor) == 0 {
 			tx.delete(key)
-			return nil
-		}); err != nil {
-			logger.Warnf("Delete stats cleanup cursor %s: %s", name, err)
+		} else {
+			tx.set(key, cursor)
 		}
+		return nil
+	})
+	if err == nil || ctx.Canceled() {
 		return
 	}
-	if err := m.setValue(key, cursor); err != nil {
+	if len(cursor) == 0 {
+		logger.Warnf("Delete stats cleanup cursor %s: %s", name, err)
+	} else {
 		logger.Warnf("Save stats cleanup cursor %s: %s", name, err)
 	}
 }
 
+// cleanupTxn bounds stats-ack cleanup transactions like a stats flush: a
+// cleanup batch must not fall back to the default 50 retries and quadratic
+// backoff against a pressured metadata store.
+func (m *kvMeta) cleanupTxn(ctx Context, f func(*kvTxn) error) error {
+	tctx := WrapWithTimeout(ctx, statsFlushTimeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
+	err := m.txn(tctx, f, 0)
+	tctx.Cancel()
+	return err
+}
+
 func (m *kvMeta) cleanupStatsAck() error {
-	if m.conf.ReadOnly {
+	return m.cleanupStatsAckCtx(Background())
+}
+
+func (m *kvMeta) cleanupStatsAckCtx(ctx Context) error {
+	if m.conf.ReadOnly || ctx.Canceled() {
 		return nil
 	}
 	if !m.statsAckCleanupBusy.CompareAndSwap(false, true) {
@@ -929,13 +949,19 @@ func (m *kvMeta) cleanupStatsAck() error {
 	defer m.statsAckCleanupBusy.Store(false)
 	now := statsNow()
 	cutoff := now.Add(-statsAckStaleGrace).Unix()
-	if err := m.cleanupStatsAckTombstones(cutoff, now.Unix()); err != nil {
+	if err := m.cleanupStatsAckTombstones(ctx, cutoff, now.Unix()); err != nil {
 		return err
 	}
-	if err := m.cleanupStatsAckLocal(cutoff, now.Unix()); err != nil {
+	if ctx.Canceled() {
+		return nil
+	}
+	if err := m.cleanupStatsAckLocal(ctx, cutoff, now.Unix()); err != nil {
 		return err
 	}
-	return m.cleanupStatsAckOrphans(now.Unix())
+	if ctx.Canceled() {
+		return nil
+	}
+	return m.cleanupStatsAckOrphans(ctx, now.Unix())
 }
 
 func mapSortedKeys(vals map[string][]byte) []string {
@@ -947,7 +973,7 @@ func mapSortedKeys(vals map[string][]byte) []string {
 	return keys
 }
 
-func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
+func (m *kvMeta) cleanupStatsAckTombstones(ctx Context, cutoff, now int64) error {
 	// XFE indexes tombstones by timestamp so expired entries always sort
 	// first; no cursor is needed and churn cannot starve older entries.
 	prefix := m.fmtKey("XFE")
@@ -959,7 +985,10 @@ func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
 		if rem := statsAckExpiredVisitBudget - spent; rem < fetch {
 			fetch = rem
 		}
-		vals, next, visited, err := m.scanRange(Background(), prefix, end, cursor, fetch, true, nil)
+		if ctx.Canceled() {
+			return ctx.Err()
+		}
+		vals, next, visited, err := m.scanRange(ctx, prefix, end, cursor, fetch, true, nil)
 		if err != nil {
 			return err
 		}
@@ -971,7 +1000,7 @@ func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
 				if j > len(keys) {
 					j = len(keys)
 				}
-				if err := m.processTombstoneBatch(keys[i:j], cutoff, now); err != nil {
+				if err := m.processTombstoneBatch(ctx, keys[i:j], cutoff, now); err != nil {
 					return err
 				}
 			}
@@ -984,14 +1013,14 @@ func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
 	return nil
 }
 
-func (m *kvMeta) processTombstoneBatch(keys []string, cutoff, now int64) error {
+func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now int64) error {
 	type xfeMeta struct {
 		xfe, tomb, sess, ackSpace, ackInodes []byte
 		ts                                   int64
 		sid                                  uint64
 		off                                  int
 	}
-	return m.txn(Background(), func(tx *kvTxn) error {
+	return m.cleanupTxn(ctx, func(tx *kvTxn) error {
 		var qKeys [][]byte
 		var metas []xfeMeta
 		for _, k := range keys {
@@ -1074,13 +1103,13 @@ func (m *kvMeta) processTombstoneBatch(keys []string, cutoff, now int64) error {
 	})
 }
 
-func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
+func (m *kvMeta) cleanupStatsAckLocal(ctx Context, cutoff, now int64) error {
 	prefix := m.fmtKey("XFM")
 	loaded := m.loadStatsCursor("XFM", prefix)
 	cursor := loaded
 	defer func() {
 		if !bytes.Equal(loaded, cursor) {
-			m.saveStatsCursor("XFM", cursor)
+			m.saveStatsCursor(ctx, "XFM", cursor)
 		}
 	}()
 	spent := 0
@@ -1089,7 +1118,10 @@ func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
 		if rem := statsAckCleanupVisitBudget - spent; rem < fetch {
 			fetch = rem
 		}
-		vals, next, visited, err := m.scanRange(Background(), prefix, nextKey(prefix), cursor, fetch, false, func(k, v []byte) bool {
+		if ctx.Canceled() {
+			return ctx.Err()
+		}
+		vals, next, visited, err := m.scanRange(ctx, prefix, nextKey(prefix), cursor, fetch, false, func(k, v []byte) bool {
 			_, ts, _, ok := parseLocalStatsAck(v)
 			return ok && ts <= cutoff
 		})
@@ -1105,7 +1137,7 @@ func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
 					j = len(keys)
 				}
 				batch := keys[i:j]
-				err = m.txn(Background(), func(tx *kvTxn) error {
+				err = m.cleanupTxn(ctx, func(tx *kvTxn) error {
 					qKeys := make([][]byte, len(batch))
 					for idx, k := range batch {
 						qKeys[idx] = []byte(k)
@@ -1145,13 +1177,13 @@ func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
 // cleanupStatsAckOrphans reclaims ack keys whose session row disappeared
 // without a tombstone (e.g. cleaned up by an older client during a rolling
 // upgrade). It is bounded and resumable like the other cleanup passes.
-func (m *kvMeta) cleanupStatsAckOrphans(now int64) error {
+func (m *kvMeta) cleanupStatsAckOrphans(ctx Context, now int64) error {
 	prefix := m.fmtKey("XFL")
 	loaded := m.loadStatsCursor("XFL", prefix)
 	cursor := loaded
 	defer func() {
 		if !bytes.Equal(loaded, cursor) {
-			m.saveStatsCursor("XFL", cursor)
+			m.saveStatsCursor(ctx, "XFL", cursor)
 		}
 	}()
 	spent := 0
@@ -1160,7 +1192,10 @@ func (m *kvMeta) cleanupStatsAckOrphans(now int64) error {
 		if rem := statsAckOrphanVisitBudget - spent; rem < fetch {
 			fetch = rem
 		}
-		vals, next, visited, err := m.scanRange(Background(), prefix, nextKey(prefix), cursor, fetch, false, func(k, v []byte) bool {
+		if ctx.Canceled() {
+			return ctx.Err()
+		}
+		vals, next, visited, err := m.scanRange(ctx, prefix, nextKey(prefix), cursor, fetch, false, func(k, v []byte) bool {
 			if len(k) <= 11 || len(v) < 8 {
 				return false
 			}
@@ -1179,7 +1214,7 @@ func (m *kvMeta) cleanupStatsAckOrphans(now int64) error {
 					j = len(keys)
 				}
 				batch := keys[i:j]
-				err = m.txn(Background(), func(tx *kvTxn) error {
+				err = m.cleanupTxn(ctx, func(tx *kvTxn) error {
 					type orphanMeta struct {
 						key, tomb, sess, ack []byte
 						sid                  uint64

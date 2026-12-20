@@ -240,7 +240,7 @@ func (symCache *symlinkCache) Store(inode Ino, path []byte) {
 	}
 }
 
-func (symCache *symlinkCache) clean(ctx Context, wg *sync.WaitGroup) {
+func (symCache *symlinkCache) clean(ctx Context, wg *sessionWaitGroup) {
 	defer wg.Done()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -296,10 +296,10 @@ type baseMeta struct {
 	aclCache     aclAPI.Cache
 
 	sessCtx Context
-	sessWG  sync.WaitGroup
+	sessWG  sessionWaitGroup
 
 	dSliceMu sync.Mutex
-	dSliceWG sync.WaitGroup
+	dSliceWG sessionWaitGroup
 
 	dirStatsLock sync.RWMutex
 	dirStats     map[Ino]dirStat
@@ -883,7 +883,7 @@ func (m *baseMeta) stopDeleteSliceTasksBefore(deadline time.Time) {
 	close(m.dslices)
 	m.dslices = nil
 	m.dSliceMu.Unlock()
-	waitGroupBefore(&m.dSliceWG, deadline, "wait for delete slice workers")
+	m.dSliceWG.WaitBefore(deadline, "wait for delete slice workers")
 }
 
 func (m *baseMeta) stopDeleteSliceTasks() {
@@ -1035,8 +1035,11 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 		}
 		logger.Infof("clean up stale session %d %+v: %v", sid, s.SessionInfo, m.en.doCleanStaleSession(sid))
 	}
-	if cleaner, ok := m.en.(interface{ cleanupStatsAck() error }); ok {
-		if err := cleaner.cleanupStatsAck(); err != nil {
+	if ctx.Canceled() {
+		return
+	}
+	if cleaner, ok := m.en.(interface{ cleanupStatsAckCtx(Context) error }); ok {
+		if err := cleaner.cleanupStatsAckCtx(ctx); err != nil {
 			logger.Warnf("cleanup stats ack keys: %s", err)
 		}
 	}
@@ -1051,8 +1054,9 @@ func (m *baseMeta) CloseSession() error {
 	// Stats flush is best-effort at shutdown: bound it by the shared deadline
 	// and keep it out of the returned error so a slow meta backend cannot make
 	// mount/gateway treat a normal umount as a crash.
-	if err := m.flushSessionBefore(deadline); err != nil {
-		logger.Warnf("flush session %d: %s", m.sid, err)
+	flushErr := m.flushSessionBefore(deadline)
+	if flushErr != nil {
+		logger.Warnf("flush session %d: %s", m.sid, flushErr)
 	}
 	// Session cleanup must stay serialized with refresh revival. If the revive
 	// lock cannot be acquired within the remaining shutdown budget, skip the
@@ -1079,8 +1083,8 @@ func (m *baseMeta) CloseSession() error {
 			}
 		}
 	}
-	waitGroupBefore(&m.sessWG, deadline, "wait for session workers")
-	if !m.conf.ReadOnly {
+	m.sessWG.WaitBefore(deadline, "wait for session workers")
+	if !m.conf.ReadOnly && flushErr == nil {
 		if cleaner, ok := m.en.(interface{ deleteStatsAck(time.Time) error }); ok {
 			if cleanErr := cleaner.deleteStatsAck(deadline); cleanErr != nil {
 				logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
@@ -1107,16 +1111,61 @@ func (m *baseMeta) flushSessionBefore(deadline time.Time) error {
 	return err
 }
 
-// waitGroupBefore waits for wg until deadline. Session workers may be stuck
+// sessionWaitGroup is a wait group whose deadline wait does not leave a
+// goroutine behind. sync.WaitGroup panics if it is reused while an abandoned
+// Wait is still returning; CloseSession may time out and the same Meta can
+// start a new session later (for example the restore loop).
+type sessionWaitGroup struct {
+	mu   sync.Mutex
+	n    int
+	done chan struct{}
+}
+
+func (g *sessionWaitGroup) Add(delta int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n == 0 && delta > 0 {
+		g.done = make(chan struct{})
+	}
+	g.n += delta
+	if g.n < 0 {
+		panic("sessionWaitGroup: negative counter")
+	}
+	if g.n == 0 && g.done != nil {
+		close(g.done)
+		g.done = nil
+	}
+}
+
+func (g *sessionWaitGroup) Done() { g.Add(-1) }
+
+func (g *sessionWaitGroup) waitChan() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n == 0 {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+	return g.done
+}
+
+func (g *sessionWaitGroup) Wait() { <-g.waitChan() }
+
+// WaitBefore waits for the group until deadline. Session workers may be stuck
 // inside an engine call that ignores shutdown, so umount must not wait forever.
-func waitGroupBefore(wg *sync.WaitGroup, deadline time.Time, name string) {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
+func (g *sessionWaitGroup) WaitBefore(deadline time.Time, name string) {
+	ch := g.waitChan()
+	select {
+	case <-ch:
+		return
+	default:
+	}
 	if deadline.IsZero() {
-		<-done
+		<-ch
 		return
 	}
 	rem := time.Until(deadline)
@@ -1127,7 +1176,7 @@ func waitGroupBefore(wg *sync.WaitGroup, deadline time.Time, name string) {
 	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
-	case <-done:
+	case <-ch:
 	case <-timer.C:
 		logger.Warnf("%s exceeded shutdown budget", name)
 	}
