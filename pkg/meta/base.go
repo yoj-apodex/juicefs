@@ -1050,16 +1050,30 @@ func (m *baseMeta) CloseSession() error {
 	if err := m.flushSessionBefore(deadline); err != nil {
 		logger.Warnf("flush session %d: %s", m.sid, err)
 	}
-	reviveLocked := m.lockReviveBefore(deadline)
+	// Session cleanup must stay serialized with refresh revival. If the revive
+	// lock cannot be acquired within the remaining shutdown budget, skip the
+	// cleanup and leave the session for stale-session cleanup.
 	var err error
 	if m.sid > 0 && !m.conf.ReadOnly {
-		if cleanErr := m.en.doCleanStaleSession(m.sid); cleanErr != nil {
-			logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
-			err = cleanErr
+		if !m.lockReviveBefore(deadline) {
+			logger.Warnf("Skip clean stale session %d: revive lock busy before shutdown deadline", m.sid)
+		} else {
+			done := make(chan error, 1)
+			go func() {
+				cleanErr := m.en.doCleanStaleSession(m.sid)
+				m.unlockRevive()
+				done <- cleanErr
+			}()
+			select {
+			case cleanErr := <-done:
+				if cleanErr != nil {
+					logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
+					err = cleanErr
+				}
+			case <-time.After(time.Until(deadline)):
+				logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
+			}
 		}
-	}
-	if reviveLocked {
-		m.unlockRevive()
 	}
 	m.sessWG.Wait()
 	if !m.conf.ReadOnly {
@@ -1083,10 +1097,39 @@ func (m *baseMeta) flushSessionBefore(deadline time.Time) error {
 		return nil
 	}
 	err := m.flushStatsBefore(deadline)
-	m.doFlushDirStat()
-	m.doFlushQuotas()
+	m.runBoundedStep(deadline, "flush dir stat", m.doFlushDirStat)
+	m.runBoundedStep(deadline, "flush quotas", m.doFlushQuotas)
 	logger.Infof("flush session %d:", m.sid)
 	return err
+}
+
+// runBoundedStep runs fn in a goroutine and waits for it until deadline.
+// Best-effort shutdown work uses it so a stuck metadata operation cannot
+// exceed statsFlushShutdownBudget.
+func (m *baseMeta) runBoundedStep(deadline time.Time, name string, fn func()) bool {
+	if deadline.IsZero() {
+		fn()
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		logger.Warnf("Skip %s: shutdown budget exhausted", name)
+		return false
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		logger.Warnf("%s exceeded shutdown budget", name)
+		return false
+	}
 }
 
 func (m *baseMeta) FlushSession() {

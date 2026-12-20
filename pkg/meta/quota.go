@@ -342,7 +342,9 @@ func (m *baseMeta) doFlushStats() {
 }
 
 func (m *baseMeta) doFlushStatsCtx(ctx Context) {
-	m.lockStats()
+	if !m.lockStatsCtx(ctx) {
+		return
+	}
 	if f, ok := m.en.(interface{ flushStatsCtx(Context) }); ok {
 		defer m.unlockStats()
 		f.flushStatsCtx(ctx)
@@ -353,14 +355,23 @@ func (m *baseMeta) doFlushStatsCtx(ctx Context) {
 	// returns, so shutdown never starts a second concurrent flush.
 	done := make(chan struct{})
 	go func() {
-		defer m.unlockStats()
 		defer close(done)
+		defer m.unlockStats()
 		m.en.doFlushStats()
 	}()
 	select {
 	case <-done:
 	case <-ctx.Done():
 		logger.Warnf("Flush stats interrupted: %s", ctx.Err())
+	}
+}
+
+func (m *baseMeta) lockStatsCtx(ctx Context) bool {
+	select {
+	case m.fsStatsLock <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -388,8 +399,8 @@ func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
 	}
 	done := make(chan struct{})
 	go func() {
-		defer m.unlockStats()
 		defer close(done)
+		defer m.unlockStats()
 		m.en.doFlushStats()
 	}()
 	timer := time.NewTimer(rem)

@@ -834,6 +834,7 @@ const (
 	statsAckCleanupBatch       = 12 // keep each txn under etcd's 128-op limit
 	statsAckCleanupVisitBudget = 512
 	statsAckExpiredVisitBudget = 4096
+	statsAckCleanupFetch       = 128
 	statsAckOrphanVisitBudget  = 128
 )
 
@@ -849,30 +850,28 @@ func cursorAfter(key []byte) []byte {
 	return nil
 }
 
-// scanBoundedRange visits at most visitLimit keys in [start, end), collects up
-// to matchLimit keys accepted by filter, and returns the cursor for the next
-// call. A nil cursor means the range end was reached.
-func (m *kvMeta) scanBoundedRange(ctx context.Context, prefix, end, start []byte, visitLimit, matchLimit int, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
+// scanRange visits at most fetchLimit keys in [start, end), returning all keys
+// accepted by filter and the cursor after the last visited key (nil when the
+// range end was reached). The backend never fetches more than fetchLimit keys.
+func (m *kvMeta) scanRange(ctx context.Context, prefix, end, start []byte, fetchLimit int, keysOnly bool, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
 	if len(start) == 0 {
 		start = prefix
 	}
-	values := make(map[string][]byte)
+	var values map[string][]byte
 	var last []byte
-	more := false
 	var visited int
 	err := m.client.txn(ctx, func(tx *kvTxn) error {
-		visited = tx.scanLimited(start, end, false, visitLimit, func(k, v []byte) bool {
+		// Reset on every callback invocation: FDB may retry the closure.
+		values = make(map[string][]byte)
+		last = nil
+		visited = tx.scanLimited(start, end, keysOnly, fetchLimit, func(k, v []byte) bool {
 			last = append(last[:0], k...)
-			if filter(k, v) {
+			if filter == nil || filter(k, v) {
 				values[string(k)] = v
-				if len(values) >= matchLimit {
-					more = true
-					return false
-				}
 			}
 			return true
 		})
-		if visited < visitLimit && !more {
+		if visited < fetchLimit {
 			last = nil
 		}
 		return nil
@@ -884,14 +883,6 @@ func (m *kvMeta) scanBoundedRange(ctx context.Context, prefix, end, start []byte
 		return values, nil, visited, nil
 	}
 	return values, cursorAfter(last), visited, nil
-}
-
-// scanBounded visits at most visitLimit keys starting at start (or prefix when
-// start is empty), collects up to matchLimit keys accepted by filter, and
-// returns the cursor for the next call. A nil cursor means the prefix end was
-// reached.
-func (m *kvMeta) scanBounded(ctx context.Context, prefix, start []byte, visitLimit, matchLimit int, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
-	return m.scanBoundedRange(ctx, prefix, nextKey(prefix), start, visitLimit, matchLimit, filter)
 }
 
 func (m *kvMeta) statsCursorKey(name string) []byte {
@@ -947,6 +938,15 @@ func (m *kvMeta) cleanupStatsAck() error {
 	return m.cleanupStatsAckOrphans(now.Unix())
 }
 
+func mapSortedKeys(vals map[string][]byte) []string {
+	keys := make([]string, 0, len(vals))
+	for k := range vals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
 	// XFE indexes tombstones by timestamp so expired entries always sort
 	// first; no cursor is needed and churn cannot starve older entries.
@@ -955,81 +955,123 @@ func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
 	var cursor []byte
 	spent := 0
 	for spent < statsAckExpiredVisitBudget {
-		vals, next, visited, err := m.scanBoundedRange(Background(), prefix, end, cursor, statsAckExpiredVisitBudget-spent, statsAckCleanupBatch, func(k, v []byte) bool {
-			_, _, ok := parseStatsTombstoneExpiryKey(k)
-			return ok
-		})
+		fetch := statsAckCleanupFetch
+		if rem := statsAckExpiredVisitBudget - spent; rem < fetch {
+			fetch = rem
+		}
+		vals, next, visited, err := m.scanRange(Background(), prefix, end, cursor, fetch, true, nil)
 		if err != nil {
 			return err
 		}
 		spent += visited
-		if len(vals) == 0 || visited == 0 {
-			break
-		}
-		err = m.txn(Background(), func(tx *kvTxn) error {
-			for k := range vals {
-				xfeKey := []byte(k)
-				ts, sid, ok := parseStatsTombstoneExpiryKey(xfeKey)
-				if !ok {
-					continue
+		if len(vals) > 0 {
+			keys := mapSortedKeys(vals)
+			for i := 0; i < len(keys); i += statsAckCleanupBatch {
+				j := i + statsAckCleanupBatch
+				if j > len(keys) {
+					j = len(keys)
 				}
-				if tx.get(xfeKey) == nil {
-					continue
-				}
-				tombKey := m.statsAckTombstoneKey(sid)
-				raw := tx.get(tombKey)
-				if len(raw) == 0 {
-					tx.delete(xfeKey)
-					continue
-				}
-				rawTs, ok := parseTombstoneTime(raw)
-				if !ok || rawTs != ts {
-					// Stale index entry from an overwritten tombstone.
-					tx.delete(xfeKey)
-					continue
-				}
-				if len(raw) == 8 {
-					if tx.get(m.sessionKey(sid)) != nil {
-						// The session is live again: keep its ack keys and
-						// drop the stale tombstone.
-						tx.delete(tombKey)
-						tx.delete(xfeKey)
-						continue
-					}
-					mask := 0
-					var spaceToken, inodesToken int64
-					if ack := tx.get(m.statsAckKey(sid, usedSpace)); len(ack) >= 8 {
-						mask |= 1
-						spaceToken = parseStatsAckToken(ack)
-					}
-					if ack := tx.get(m.statsAckKey(sid, totalInodes)); len(ack) >= 8 {
-						mask |= 2
-						inodesToken = parseStatsAckToken(ack)
-					}
-					tx.delete(m.statsAckKey(sid, usedSpace))
-					tx.delete(m.statsAckKey(sid, totalInodes))
-					// Retain the reclaimed tokens for another grace period
-					// so revival can distinguish applied vs unapplied pending.
-					tx.set(tombKey, packStatsReclaim(now, mask, spaceToken, inodesToken))
-					tx.delete(xfeKey)
-					tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
-				} else {
-					// Expired reclaim marker.
-					tx.delete(tombKey)
-					tx.delete(xfeKey)
+				if err := m.processTombstoneBatch(keys[i:j], cutoff, now); err != nil {
+					return err
 				}
 			}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
-		if next == nil {
+		if next == nil || visited < fetch {
 			break
 		}
 		cursor = next
 	}
 	return nil
+}
+
+func (m *kvMeta) processTombstoneBatch(keys []string, cutoff, now int64) error {
+	type xfeMeta struct {
+		xfe, tomb, sess, ackSpace, ackInodes []byte
+		ts                                   int64
+		sid                                  uint64
+		off                                  int
+	}
+	return m.txn(Background(), func(tx *kvTxn) error {
+		var qKeys [][]byte
+		var metas []xfeMeta
+		for _, k := range keys {
+			key := []byte(k)
+			ts, sid, ok := parseStatsTombstoneExpiryKey(key)
+			if !ok {
+				// Malformed key inside the expiry range: remove it so it cannot
+				// consume scan budget forever.
+				tx.delete(key)
+				continue
+			}
+			metas = append(metas, xfeMeta{
+				xfe:       key,
+				tomb:      m.statsAckTombstoneKey(sid),
+				sess:      m.sessionKey(sid),
+				ackSpace:  m.statsAckKey(sid, usedSpace),
+				ackInodes: m.statsAckKey(sid, totalInodes),
+				ts:        ts,
+				sid:       sid,
+				off:       len(qKeys),
+			})
+			qKeys = append(qKeys, key, m.statsAckTombstoneKey(sid), m.sessionKey(sid),
+				m.statsAckKey(sid, usedSpace), m.statsAckKey(sid, totalInodes))
+		}
+		if len(metas) == 0 {
+			return nil
+		}
+		res := tx.gets(qKeys...)
+		for _, mt := range metas {
+			xfeVal := res[mt.off]
+			tombVal := res[mt.off+1]
+			sessVal := res[mt.off+2]
+			ackSpace := res[mt.off+3]
+			ackInodes := res[mt.off+4]
+			if len(xfeVal) == 0 {
+				continue
+			}
+			if len(tombVal) == 0 {
+				tx.delete(mt.xfe)
+				continue
+			}
+			rawTs, ok := parseTombstoneTime(tombVal)
+			if !ok || rawTs != mt.ts {
+				// Stale index entry from an overwritten tombstone.
+				tx.delete(mt.xfe)
+				continue
+			}
+			if len(tombVal) == 8 {
+				if len(sessVal) > 0 {
+					// The session is live again: keep its ack keys and drop
+					// the stale tombstone.
+					tx.delete(mt.tomb)
+					tx.delete(mt.xfe)
+					continue
+				}
+				mask := 0
+				var spaceToken, inodesToken int64
+				if len(ackSpace) >= 8 {
+					mask |= 1
+					spaceToken = parseStatsAckToken(ackSpace)
+				}
+				if len(ackInodes) >= 8 {
+					mask |= 2
+					inodesToken = parseStatsAckToken(ackInodes)
+				}
+				tx.delete(mt.ackSpace)
+				tx.delete(mt.ackInodes)
+				// Retain the reclaimed tokens for another grace period so
+				// revival can distinguish applied vs unapplied pending.
+				tx.set(mt.tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
+				tx.delete(mt.xfe)
+				tx.set(m.statsTombstoneExpiryKey(now, mt.sid), []byte{1})
+			} else {
+				// Expired reclaim marker.
+				tx.delete(mt.tomb)
+				tx.delete(mt.xfe)
+			}
+		}
+		return nil
+	})
 }
 
 func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
@@ -1043,7 +1085,11 @@ func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
 	}()
 	spent := 0
 	for spent < statsAckCleanupVisitBudget {
-		vals, next, visited, err := m.scanBounded(Background(), prefix, cursor, statsAckCleanupVisitBudget-spent, statsAckCleanupBatch, func(k, v []byte) bool {
+		fetch := statsAckCleanupFetch
+		if rem := statsAckCleanupVisitBudget - spent; rem < fetch {
+			fetch = rem
+		}
+		vals, next, visited, err := m.scanRange(Background(), prefix, nextKey(prefix), cursor, fetch, false, func(k, v []byte) bool {
 			_, ts, _, ok := parseLocalStatsAck(v)
 			return ok && ts <= cutoff
 		})
@@ -1052,29 +1098,42 @@ func (m *kvMeta) cleanupStatsAckLocal(cutoff, now int64) error {
 		}
 		spent += visited
 		if len(vals) > 0 {
-			err = m.txn(Background(), func(tx *kvTxn) error {
-				for k := range vals {
-					key := []byte(k)
-					raw := tx.get(key)
-					token, ts, reclaimed, ok := parseLocalStatsAck(raw)
-					if !ok || ts > cutoff {
-						continue
-					}
-					if reclaimed {
-						tx.delete(key)
-					} else {
-						// Keep the token for another grace so a delayed retry
-						// of an already-applied commit cannot double count.
-						tx.set(key, packReclaimedLocalStatsAck(token, now))
-					}
+			keys := mapSortedKeys(vals)
+			for i := 0; i < len(keys); i += statsAckCleanupBatch {
+				j := i + statsAckCleanupBatch
+				if j > len(keys) {
+					j = len(keys)
 				}
-				return nil
-			})
-			if err != nil {
-				return err
+				batch := keys[i:j]
+				err = m.txn(Background(), func(tx *kvTxn) error {
+					qKeys := make([][]byte, len(batch))
+					for idx, k := range batch {
+						qKeys[idx] = []byte(k)
+					}
+					res := tx.gets(qKeys...)
+					for idx, k := range batch {
+						key := []byte(k)
+						token, ts, reclaimed, ok := parseLocalStatsAck(res[idx])
+						if !ok || ts > cutoff {
+							continue
+						}
+						if reclaimed {
+							tx.delete(key)
+						} else {
+							// Keep the token for another grace so a delayed
+							// retry of an already-applied commit cannot
+							// double count.
+							tx.set(key, packReclaimedLocalStatsAck(token, now))
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					return err
+				}
 			}
 		}
-		if next == nil || visited == 0 {
+		if next == nil || visited < fetch {
 			cursor = nil
 			break
 		}
@@ -1097,7 +1156,11 @@ func (m *kvMeta) cleanupStatsAckOrphans(now int64) error {
 	}()
 	spent := 0
 	for spent < statsAckOrphanVisitBudget {
-		vals, next, visited, err := m.scanBounded(Background(), prefix, cursor, statsAckOrphanVisitBudget-spent, statsAckCleanupBatch, func(k, v []byte) bool {
+		fetch := statsAckCleanupFetch
+		if rem := statsAckOrphanVisitBudget - spent; rem < fetch {
+			fetch = rem
+		}
+		vals, next, visited, err := m.scanRange(Background(), prefix, nextKey(prefix), cursor, fetch, false, func(k, v []byte) bool {
 			if len(k) <= 11 || len(v) < 8 {
 				return false
 			}
@@ -1109,31 +1172,56 @@ func (m *kvMeta) cleanupStatsAckOrphans(now int64) error {
 		}
 		spent += visited
 		if len(vals) > 0 {
-			err = m.txn(Background(), func(tx *kvTxn) error {
-				for k := range vals {
-					key := []byte(k)
-					if len(key) <= 11 {
-						continue
-					}
-					sid := binary.BigEndian.Uint64(key[len(key)-8:])
-					if isLocalStatsSid(sid) {
-						continue
-					}
-					if len(tx.get(m.statsAckTombstoneKey(sid))) > 0 || tx.get(m.sessionKey(sid)) != nil {
-						continue
-					}
-					// Start the tombstone grace so the ack keys are reclaimed
-					// after the usual period.
-					tx.set(m.statsAckTombstoneKey(sid), m.packInt64(now))
-					tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
+			keys := mapSortedKeys(vals)
+			for i := 0; i < len(keys); i += statsAckCleanupBatch {
+				j := i + statsAckCleanupBatch
+				if j > len(keys) {
+					j = len(keys)
 				}
-				return nil
-			})
-			if err != nil {
-				return err
+				batch := keys[i:j]
+				err = m.txn(Background(), func(tx *kvTxn) error {
+					type orphanMeta struct {
+						key, tomb, sess, ack []byte
+						sid                  uint64
+						off                  int
+					}
+					var qKeys [][]byte
+					var metas []orphanMeta
+					for _, k := range batch {
+						key := []byte(k)
+						sid := binary.BigEndian.Uint64(key[len(key)-8:])
+						if isLocalStatsSid(sid) {
+							continue
+						}
+						metas = append(metas, orphanMeta{
+							key: key, tomb: m.statsAckTombstoneKey(sid),
+							sess: m.sessionKey(sid), ack: key,
+							sid: sid, off: len(qKeys),
+						})
+						qKeys = append(qKeys, key, m.statsAckTombstoneKey(sid), m.sessionKey(sid))
+					}
+					if len(metas) == 0 {
+						return nil
+					}
+					res := tx.gets(qKeys...)
+					for _, mt := range metas {
+						ackVal := res[mt.off]
+						tombVal := res[mt.off+1]
+						sessVal := res[mt.off+2]
+						if len(ackVal) == 0 || len(tombVal) > 0 || len(sessVal) > 0 {
+							continue
+						}
+						tx.set(mt.tomb, m.packInt64(now))
+						tx.set(m.statsTombstoneExpiryKey(now, mt.sid), []byte{1})
+					}
+					return nil
+				})
+				if err != nil {
+					return err
+				}
 			}
 		}
-		if next == nil || visited == 0 {
+		if next == nil || visited < fetch {
 			cursor = nil
 			break
 		}
