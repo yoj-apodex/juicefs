@@ -758,7 +758,12 @@ func (m *baseMeta) doFlushQuotasCtx(ctx Context) {
 	if len(allQuotas) == 0 || ctx.Canceled() {
 		return
 	}
-	if err := m.en.doFlushQuotas(ctx, allQuotas); err != nil {
+	// Quota deltas are applied additively without idempotency tokens. Do not
+	// let shutdown cancellation or a deadline abort an in-flight commit: an
+	// applied-but-canceled transaction would leave the pending delta in memory
+	// and be replayed on the next flush. CloseSession bounds its wait for the
+	// lock and call with runBoundedStep instead.
+	if err := m.en.doFlushQuotas(Background(), allQuotas); err != nil {
 		logger.Warnf("Flush quotas: %s", err)
 		return
 	}

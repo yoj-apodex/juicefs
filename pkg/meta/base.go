@@ -868,7 +868,22 @@ func (m *baseMeta) startDeleteSliceTasks() {
 			for {
 				select {
 				case <-ctx.Done():
-					return
+					// Drain already queued deletions so shutdown does not
+					// drop slices that were accepted before cancellation.
+					for {
+						m.dSliceMu.Lock()
+						select {
+						case s, ok := <-dslices:
+							m.dSliceMu.Unlock()
+							if !ok {
+								return
+							}
+							m.deleteSlice_(s.Id, s.Size)
+						default:
+							m.dSliceMu.Unlock()
+							return
+						}
+					}
 				case s, ok := <-dslices:
 					if !ok {
 						return

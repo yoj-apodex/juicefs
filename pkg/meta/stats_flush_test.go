@@ -3924,3 +3924,147 @@ func TestStatsFlushCloseKeepsSustainedSliceCleanup(t *testing.T) {
 	}
 	km.dSliceWG.WaitBefore(time.Now().Add(5*time.Second), "test drain")
 }
+
+type quotaCtxProbeEngine struct {
+	engine
+	entered  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	calls    int
+	applied  int64
+	canceled bool
+}
+
+func (e *quotaCtxProbeEngine) doFlushStats()                                  {}
+func (e *quotaCtxProbeEngine) getCounter(string) (int64, error)               { return 0, nil }
+func (e *quotaCtxProbeEngine) doUpdateDirStat(Context, map[Ino]dirStat) error { return nil }
+func (e *quotaCtxProbeEngine) doCleanStaleSession(uint64) error               { return nil }
+func (e *quotaCtxProbeEngine) doDeleteSlice(uint64, uint32) error             { return nil }
+func (e *quotaCtxProbeEngine) doFlushQuotas(ctx Context, quotas []*iQuota) error {
+	e.mu.Lock()
+	e.calls++
+	n := e.calls
+	for _, q := range quotas {
+		e.applied += q.quota.newSpace
+	}
+	e.mu.Unlock()
+	if n == 1 {
+		e.once.Do(func() { close(e.entered) })
+		select {
+		case <-ctx.Done():
+			e.mu.Lock()
+			e.canceled = true
+			e.mu.Unlock()
+			return ctx.Err()
+		case <-e.release:
+			return nil
+		}
+	}
+	return nil
+}
+
+func TestStatsFlushCloseDrainsQueuedDeleteSlices(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 500 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	eng := &quotaCtxProbeEngine{entered: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	b.msgCallbacks = &msgCallbacks{callbacks: make(map[uint32]MsgCallback)}
+	b.setFormat(&Format{DirStats: true})
+	b.dirQuotas = map[uint64]*Quota{1: {newSpace: 1, MaxSpace: -1, MaxInodes: -1}}
+	b.conf.MaxDeletes = 1
+	b.setSessCtx(NewContext(0, 0, []uint32{0}))
+	firstStarted := make(chan struct{})
+	firstRelease := make(chan struct{})
+	var once sync.Once
+	var processed atomic.Int32
+	b.OnMsg(DeleteSlice, func(...interface{}) error {
+		once.Do(func() {
+			close(firstStarted)
+			<-firstRelease
+		})
+		processed.Add(1)
+		return nil
+	})
+	b.startDeleteSliceTasks()
+	const total = 20
+	for i := 1; i <= total; i++ {
+		b.deleteSlice(uint64(i), 4096)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		close(firstRelease)
+		close(eng.release)
+		t.Fatal("worker did not start")
+	}
+	done := make(chan error, 1)
+	go func() { done <- b.CloseSession() }()
+	select {
+	case <-eng.entered:
+	case <-time.After(time.Second):
+		close(firstRelease)
+		close(eng.release)
+		t.Fatal("CloseSession flush did not start")
+	}
+	// CloseSession has canceled sessCtx before flushing. Unblock the worker;
+	// it must still drain the dequeued slices before exiting.
+	close(firstRelease)
+	close(eng.release)
+	if err := <-done; err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if got := processed.Load(); got != total {
+		t.Fatalf("queued slices processed = %d, want %d", got, total)
+	}
+}
+
+func TestStatsFlushCloseQuotaFlushNotCanceled(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 500 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	eng := &quotaCtxProbeEngine{entered: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	b.setFormat(&Format{DirStats: true})
+	b.dirQuotas = map[uint64]*Quota{1: {newSpace: 10, MaxSpace: -1, MaxInodes: -1}}
+	ctx := NewContext(0, 0, []uint32{0})
+	b.setSessCtx(ctx)
+	bgDone := make(chan struct{})
+	go func() {
+		b.doFlushQuotasCtx(ctx)
+		close(bgDone)
+	}()
+	select {
+	case <-eng.entered:
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("background quota flush did not start")
+	}
+	done := make(chan error, 1)
+	go func() { done <- b.CloseSession() }()
+	deadline := time.Now().Add(time.Second)
+	for !ctx.Canceled() {
+		if time.Now().After(deadline) {
+			close(eng.release)
+			t.Fatal("CloseSession did not cancel session ctx")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(eng.release)
+	if err := <-done; err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	<-bgDone
+	eng.mu.Lock()
+	applied, canceled, calls := eng.applied, eng.canceled, eng.calls
+	eng.mu.Unlock()
+	if canceled {
+		t.Fatal("quota flush engine observed session cancellation")
+	}
+	if applied != 10 || calls != 1 {
+		t.Fatalf("quota flush applied=%d calls=%d, want 10/1", applied, calls)
+	}
+}
