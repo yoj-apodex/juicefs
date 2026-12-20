@@ -131,7 +131,7 @@ func newKVMeta(driver, addr string, conf *Config) (Meta, error) {
 	m := &kvMeta{
 		baseMeta:      newBaseMeta(addr, conf),
 		client:        client,
-		statsLocalSid: uint64(newStatsFlushToken()),
+		statsLocalSid: uint64(newStatsFlushToken()) | (1 << 63), // high bit marks record=false namespace
 	}
 	m.en = m
 	return m, nil
@@ -666,7 +666,39 @@ func newStatsFlushToken() int64 {
 // cleanup deliberately leaves it alone because a cleaned session may revive
 // through doRefreshSession while a pending retry is still in flight.
 func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
+	if isLocalStatsSid(sid) {
+		// record=false sessions have no SE row or tombstone, so their ack keys
+		// live in a separate prefix that cleanup can age out by itself.
+		return m.fmtKey("XFM", name, sid)
+	}
 	return m.fmtKey("XFL", name, sid)
+}
+
+func isLocalStatsSid(sid uint64) bool {
+	return sid&(1<<63) != 0
+}
+
+// Local-session ack values carry the token plus the last update timestamp so
+// cleanupStatsAck can reclaim them after a process crash without a tombstone.
+func packLocalStatsAck(token, ts int64) []byte {
+	b := make([]byte, 16)
+	binary.LittleEndian.PutUint64(b[:8], uint64(token))
+	binary.BigEndian.PutUint64(b[8:], uint64(ts))
+	return b
+}
+
+func localStatsAckTime(buf []byte) (int64, bool) {
+	if len(buf) != 16 {
+		return 0, false
+	}
+	return int64(binary.BigEndian.Uint64(buf[8:])), true
+}
+
+func parseStatsAckToken(buf []byte) int64 {
+	if len(buf) < 8 {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(buf[:8]))
 }
 
 // statsAckTombstoneKey marks a stale-cleaned session whose ack keys are kept
@@ -702,6 +734,7 @@ func (m *kvMeta) deleteStatsAck(deadline time.Time) error {
 	return m.txn(ctx, func(tx *kvTxn) error {
 		tx.delete(m.statsAckKey(sid, usedSpace))
 		tx.delete(m.statsAckKey(sid, totalInodes))
+		tx.delete(m.statsAckTombstoneKey(sid))
 		return nil
 	})
 }
@@ -717,11 +750,18 @@ func (m *kvMeta) cleanupStatsAck() error {
 		return nil
 	}
 	cutoff := time.Now().Add(-statsAckStaleGrace).Unix()
+	if err := m.cleanupStatsAckTombstones(cutoff); err != nil {
+		return err
+	}
+	return m.cleanupStatsAckLocal(cutoff)
+}
+
+func (m *kvMeta) cleanupStatsAckTombstones(cutoff int64) error {
 	for {
 		// Keep each transaction under etcd's 128-operation limit and re-check
 		// the tombstone inside the transaction in case the session revived.
 		vals, err := m.scanValues(Background(), m.fmtKey("XFC"), statsAckCleanupBatch, func(k, v []byte) bool {
-			return m.parseInt64(v) <= cutoff
+			return len(v) == 8 && m.parseInt64(v) <= cutoff
 		})
 		if err != nil || len(vals) == 0 {
 			return err
@@ -734,11 +774,18 @@ func (m *kvMeta) cleanupStatsAck() error {
 					continue
 				}
 				raw := tx.get(key)
-				if raw == nil || m.parseInt64(raw) > cutoff {
+				if len(raw) != 8 || m.parseInt64(raw) > cutoff {
 					// The session revived and cleared its tombstone after the scan.
 					continue
 				}
 				sid := binary.BigEndian.Uint64(key[3:])
+				if tx.get(m.sessionKey(sid)) != nil {
+					// The session is live again: keep its ack keys and drop the
+					// stale tombstone.
+					tx.delete(key)
+					deleted++
+					continue
+				}
 				tx.delete(m.statsAckKey(sid, usedSpace))
 				tx.delete(m.statsAckKey(sid, totalInodes))
 				tx.delete(key)
@@ -755,7 +802,39 @@ func (m *kvMeta) cleanupStatsAck() error {
 	}
 }
 
-func (m *kvMeta) flushStatsCounter(deadline time.Time, name string, newCounter, cached, pending, token *int64) (bool, error) {
+func (m *kvMeta) cleanupStatsAckLocal(cutoff int64) error {
+	for {
+		vals, err := m.scanValues(Background(), m.fmtKey("XFM"), statsAckCleanupBatch, func(k, v []byte) bool {
+			ts, ok := localStatsAckTime(v)
+			return ok && ts <= cutoff
+		})
+		if err != nil || len(vals) == 0 {
+			return err
+		}
+		deleted := 0
+		err = m.txn(Background(), func(tx *kvTxn) error {
+			for k := range vals {
+				key := []byte(k)
+				raw := tx.get(key)
+				ts, ok := localStatsAckTime(raw)
+				if !ok || ts > cutoff {
+					continue
+				}
+				tx.delete(key)
+				deleted++
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if deleted == 0 {
+			return nil
+		}
+	}
+}
+
+func (m *kvMeta) flushStatsCounter(parent Context, deadline time.Time, name string, newCounter, cached, pending, token *int64) (bool, error) {
 	if *pending == 0 {
 		if v := atomic.LoadInt64(newCounter); v != 0 {
 			*pending = v
@@ -776,7 +855,7 @@ func (m *kvMeta) flushStatsCounter(deadline time.Time, name string, newCounter, 
 			timeout = rem
 		}
 	}
-	ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), timeout)
+	ctx := WrapWithTimeout(parent, timeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
 	v, err := m.incrStatsCounter(ctx, name, delta, *token)
 	ctx.Cancel()
 	if err != nil {
@@ -789,9 +868,9 @@ func (m *kvMeta) flushStatsCounter(deadline time.Time, name string, newCounter, 
 	return true, nil
 }
 
-func (m *kvMeta) flushStatsOnce(deadline time.Time) (bool, error) {
-	okSpace, errSpace := m.flushStatsCounter(deadline, usedSpace, &m.newSpace, &m.usedSpace, &m.statsSpacePending, &m.statsSpaceToken)
-	okInodes, errInodes := m.flushStatsCounter(deadline, totalInodes, &m.newInodes, &m.usedInodes, &m.statsInodesPending, &m.statsInodesToken)
+func (m *kvMeta) flushStatsOnce(parent Context, deadline time.Time) (bool, error) {
+	okSpace, errSpace := m.flushStatsCounter(parent, deadline, usedSpace, &m.newSpace, &m.usedSpace, &m.statsSpacePending, &m.statsSpaceToken)
+	okInodes, errInodes := m.flushStatsCounter(parent, deadline, totalInodes, &m.newInodes, &m.usedInodes, &m.statsInodesPending, &m.statsInodesToken)
 	if errSpace != nil {
 		return okSpace || okInodes, errSpace
 	}
@@ -802,7 +881,11 @@ func (m *kvMeta) flushStatsOnce(deadline time.Time) (bool, error) {
 }
 
 func (m *kvMeta) doFlushStats() {
-	if _, err := m.flushStatsOnce(time.Time{}); err != nil {
+	m.doFlushStatsCtx(Background())
+}
+
+func (m *kvMeta) doFlushStatsCtx(ctx Context) {
+	if _, err := m.flushStatsOnce(ctx, time.Time{}); err != nil {
 		logger.Warnf("Update stats: %s", err)
 	}
 }
@@ -819,7 +902,7 @@ func (m *kvMeta) flushStatsUntil(deadline time.Time) error {
 		if !time.Now().Before(deadline) {
 			return context.DeadlineExceeded
 		}
-		progress, err := m.flushStatsOnce(deadline)
+		progress, err := m.flushStatsOnce(Background(), deadline)
 		if err != nil {
 			return err
 		}
@@ -863,26 +946,47 @@ func (m *kvMeta) doRefreshSession() error {
 	}
 
 	logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
-	// The session was stale-cleaned. Its pending token may already have
-	// applied, so do not retry it; drop that pending delta before reviving.
-	m.fsStatsLock.Lock()
-	defer m.fsStatsLock.Unlock()
-	if m.statsSpacePending != 0 {
-		atomic.AddInt64(&m.newSpace, -m.statsSpacePending)
-		m.statsSpacePending = 0
-		m.statsSpaceToken = 0
-	}
-	if m.statsInodesPending != 0 {
-		atomic.AddInt64(&m.newInodes, -m.statsInodesPending)
-		m.statsInodesPending = 0
-		m.statsInodesToken = 0
-	}
-	return m.txn(Background(), func(tx *kvTxn) error {
+	// Revive the session and capture whether ack keys / a tombstone still
+	// guard the grace period, so pending deltas can be resolved without
+	// holding fsStatsLock across the network transaction.
+	var tombAlive bool
+	var spaceAck, inodesAck []byte
+	err = m.txn(Background(), func(tx *kvTxn) error {
+		tombAlive = tx.get(m.statsAckTombstoneKey(m.sid)) != nil
+		spaceAck = tx.get(m.statsAckKey(m.sid, usedSpace))
+		inodesAck = tx.get(m.statsAckKey(m.sid, totalInodes))
 		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
 		tx.set(m.sessionInfoKey(m.sid), m.currentSessionInfo())
 		tx.delete(m.statsAckTombstoneKey(m.sid))
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	m.lockStats()
+	defer m.unlockStats()
+	resolveStatsPending(&m.statsSpacePending, &m.statsSpaceToken, &m.newSpace, spaceAck, tombAlive)
+	resolveStatsPending(&m.statsInodesPending, &m.statsInodesToken, &m.newInodes, inodesAck, tombAlive)
+	return nil
+}
+
+// resolveStatsPending decides whether a pending delta can be retried after the
+// session revives. A delta whose ack token is present was already applied and
+// is dropped; one guarded by an ack key or tombstone was never applied and is
+// kept for an idempotent retry; if both ack and tombstone are gone (reclaimed
+// after the grace period) it is dropped to avoid a double count.
+func resolveStatsPending(pending, token, counter *int64, ack []byte, tombAlive bool) {
+	if *pending == 0 {
+		return
+	}
+	applied := ack != nil && parseStatsAckToken(ack) == *token
+	reclaimed := ack == nil && !tombAlive
+	if !applied && !reclaimed {
+		return
+	}
+	atomic.AddInt64(counter, -*pending)
+	*pending = 0
+	*token = 0
 }
 
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
@@ -959,19 +1063,16 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	}
-	m.sesMu.Lock()
-	umounting := m.umounting
-	m.sesMu.Unlock()
-	selfClose := sid == m.statsAckSid() && umounting
 	return m.txn(ctx, func(tx *kvTxn) error {
 		tx.delete(m.sessionKey(sid))
 		tx.delete(m.legacySessionKey(sid))
 		tx.delete(m.sessionInfoKey(sid))
-		if !selfClose {
-			// Keep any ack key (including one written concurrently after this
-			// cleanup) until cleanupStatsAck reclaims it after the grace period.
-			tx.set(m.statsAckTombstoneKey(sid), m.packInt64(time.Now().Unix()))
-		}
+		// Keep any ack key (including one written concurrently after this
+		// cleanup) until cleanupStatsAck reclaims it after the grace period.
+		// Self-close writes the tombstone too: deleteStatsAck removes it on
+		// success, and if that fails or the deadline expires the tombstone is
+		// the GC path for the ack keys.
+		tx.set(m.statsAckTombstoneKey(sid), m.packInt64(time.Now().Unix()))
 		if m.getFormat().ChangeLog {
 			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
 		}
@@ -1389,18 +1490,23 @@ func (m *kvMeta) incrCounterCtx(ctx Context, name string, value int64) (int64, e
 func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) (int64, error) {
 	var new int64
 	key := m.counterKey(name)
-	ackKey := m.statsAckKey(m.statsAckSid(), name)
-	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
+	sid := m.statsAckSid()
+	ackKey := m.statsAckKey(sid, name)
+	ctx = ctx.WithValue(txMethodKey{}, "incrStatsCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
 		if m.sid > 0 && tx.get(m.sessionKey(m.sid)) == nil {
 			return fmt.Errorf("session %d was cleaned up", m.sid)
 		}
-		if parseCounter(tx.get(ackKey)) == token {
+		if parseStatsAckToken(tx.get(ackKey)) == token {
 			new = parseCounter(tx.get(key))
 			return nil
 		}
 		new = tx.incrBy(key, value)
-		tx.set(ackKey, packCounter(token))
+		if isLocalStatsSid(sid) {
+			tx.set(ackKey, packLocalStatsAck(token, time.Now().Unix()))
+		} else {
+			tx.set(ackKey, packCounter(token))
+		}
 		m.genLog(tx, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
 		return nil
 	})

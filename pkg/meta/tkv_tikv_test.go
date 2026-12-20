@@ -27,17 +27,23 @@ func TestIsCounterTxn(t *testing.T) {
 		t.Fatal("plain context must not be treated as counter txn")
 	}
 	for _, name := range []string{
-		"incrCounter:usedSpace",
-		"incrCounter:totalInodes",
-		"incrCounter:nextSession",
-		"incrCounter:nextInode",
+		"incrStatsCounter:usedSpace",
+		"incrStatsCounter:totalInodes",
 	} {
 		ctx := plain.WithValue(txMethodKey{}, name)
 		if !isCounterTxn(ctx) {
 			t.Fatalf("%s must be treated as counter txn", name)
 		}
 	}
-	for _, name := range []string{"doUpdateDirStat", "setIfSmall:lastCleanupSessions", "incrCounter"} {
+	for _, name := range []string{
+		"incrCounter:usedSpace",
+		"incrCounter:totalInodes",
+		"incrCounter:nextSession",
+		"incrCounter:nextInode",
+		"doUpdateDirStat",
+		"setIfSmall:lastCleanupSessions",
+		"incrCounter",
+	} {
 		ctx := plain.WithValue(txMethodKey{}, name)
 		if isCounterTxn(ctx) {
 			t.Fatalf("%s must not be treated as counter txn", name)

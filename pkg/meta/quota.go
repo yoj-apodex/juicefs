@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -274,7 +275,10 @@ func (m *baseMeta) flushStats(ctx Context) {
 		}
 		// Flush once as soon as the phase is reached instead of after a full
 		// period, so the first flush lands in [0, P) rather than [P, 2P).
-		m.doFlushStats()
+		if ctx.Canceled() {
+			return
+		}
+		m.doFlushStatsCtx(ctx)
 	}
 
 	// The ticker is created after the first flush, otherwise the phase would
@@ -286,15 +290,56 @@ func (m *baseMeta) flushStats(ctx Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.doFlushStats()
+			if ctx.Canceled() {
+				return
+			}
+			m.doFlushStatsCtx(ctx)
 		}
 	}
 }
 
+func (m *baseMeta) lockStats() {
+	m.fsStatsLock <- struct{}{}
+}
+
+func (m *baseMeta) unlockStats() {
+	<-m.fsStatsLock
+}
+
+// lockStatsBefore waits for fsStatsLock until deadline. It returns false if
+// the deadline expires first, so shutdown cannot be blocked by a stuck
+// background flush.
+func (m *baseMeta) lockStatsBefore(deadline time.Time) bool {
+	if deadline.IsZero() {
+		m.lockStats()
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case m.fsStatsLock <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (m *baseMeta) doFlushStats() {
-	m.fsStatsLock.Lock()
-	m.en.doFlushStats()
-	m.fsStatsLock.Unlock()
+	m.doFlushStatsCtx(Background())
+}
+
+func (m *baseMeta) doFlushStatsCtx(ctx Context) {
+	m.lockStats()
+	if f, ok := m.en.(interface{ doFlushStatsCtx(Context) }); ok {
+		f.doFlushStatsCtx(ctx)
+	} else {
+		m.en.doFlushStats()
+	}
+	m.unlockStats()
 }
 
 // statsFlushShutdownBudget leaves headroom under the 30s force-exit in
@@ -302,8 +347,10 @@ func (m *baseMeta) doFlushStats() {
 var statsFlushShutdownBudget = 20 * time.Second
 
 func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
-	m.fsStatsLock.Lock()
-	defer m.fsStatsLock.Unlock()
+	if !m.lockStatsBefore(deadline) {
+		return context.DeadlineExceeded
+	}
+	defer m.unlockStats()
 	if f, ok := m.en.(interface{ flushStatsUntil(time.Time) error }); ok {
 		return f.flushStatsUntil(deadline)
 	}

@@ -356,12 +356,14 @@ func (c *tikvClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 	return nil
 }
 
-// isCounterTxn reports whether ctx increments a single-key counter. Counter
-// transactions use plain 2PC and an idempotency token, so a client error after
-// an ambiguous commit does not apply the same delta twice.
+// isCounterTxn reports whether ctx is a stats-counter flush transaction that
+// carries an idempotency token. Those transactions use plain 2PC so a client
+// error after an ambiguous commit can be retried with the same token without
+// applying the same delta twice. Other counter transactions (nextInode,
+// nextSession, ...) have no token and keep 1PC/async commit.
 func isCounterTxn(ctx context.Context) bool {
 	name, _ := ctx.Value(txMethodKey{}).(string)
-	return strings.HasPrefix(name, "incrCounter:")
+	return strings.HasPrefix(name, "incrStatsCounter:")
 }
 
 const statsTsoMaxBackoffMs = 15000 // same as transaction.TsoMaxBackoff in client-go v2.0.7

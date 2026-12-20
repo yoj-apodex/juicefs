@@ -304,7 +304,7 @@ type baseMeta struct {
 	dirStatsLock sync.RWMutex
 	dirStats     map[Ino]dirStat
 
-	fsStatsLock sync.Mutex
+	fsStatsLock chan struct{}
 	*fsStat
 
 	parentMu        sync.Mutex        // protect dirParents
@@ -378,6 +378,7 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		},
 		dirStats:    make(map[Ino]dirStat),
 		dirParents:  make(map[Ino]Ino),
+		fsStatsLock: make(chan struct{}, 1),
 		dirQuotas:   make(map[uint64]*Quota),
 		userQuotas:  make(map[uint64]*Quota),
 		groupQuotas: make(map[uint64]*Quota),
@@ -1006,32 +1007,30 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 
 func (m *baseMeta) CloseSession() error {
 	deadline := time.Now().Add(statsFlushShutdownBudget)
-	err := m.flushSessionBefore(deadline)
-	if err != nil {
-		logger.Warnf("flush session %d: %s", m.sid, err)
-	}
 	m.sesMu.Lock()
 	m.umounting = true
 	m.sesMu.Unlock()
+	if m.sessCtx != nil {
+		m.sessCtx.Cancel()
+	}
+	// Stats flush is best-effort at shutdown: bound it by the shared deadline
+	// and keep it out of the returned error so a slow meta backend cannot make
+	// mount/gateway treat a normal umount as a crash.
+	if err := m.flushSessionBefore(deadline); err != nil {
+		logger.Warnf("flush session %d: %s", m.sid, err)
+	}
+	var err error
 	if m.sid > 0 && !m.conf.ReadOnly {
 		if cleanErr := m.en.doCleanStaleSession(m.sid); cleanErr != nil {
 			logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
-			if err == nil {
-				err = cleanErr
-			}
+			err = cleanErr
 		}
-	}
-	if m.sessCtx != nil {
-		m.sessCtx.Cancel()
 	}
 	m.sessWG.Wait()
 	if !m.conf.ReadOnly {
 		if cleaner, ok := m.en.(interface{ deleteStatsAck(time.Time) error }); ok {
 			if cleanErr := cleaner.deleteStatsAck(deadline); cleanErr != nil {
 				logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
-				if err == nil {
-					err = cleanErr
-				}
 			}
 		}
 	}
