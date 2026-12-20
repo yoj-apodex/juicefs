@@ -409,3 +409,26 @@ func TestStatsFlushIdempotentAfterAmbiguousCommit(t *testing.T) {
 		t.Fatalf("txn calls = %d, want 2", got)
 	}
 }
+
+func TestStatsFlushAckKeysCleanedOnSessionClose(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(42)
+	spaceAck := km.statsAckKey(sid, usedSpace)
+	inodesAck := km.statsAckKey(sid, totalInodes)
+	if err := km.setValue(spaceAck, packCounter(1)); err != nil {
+		t.Fatalf("set space ack: %s", err)
+	}
+	if err := km.setValue(inodesAck, packCounter(2)); err != nil {
+		t.Fatalf("set inodes ack: %s", err)
+	}
+
+	if err := km.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("clean stale session: %s", err)
+	}
+	for _, key := range [][]byte{spaceAck, inodesAck} {
+		if v, err := km.get(key); err != nil || v != nil {
+			t.Fatalf("ack key %q after cleanup = %v, err %v, want deleted", key, v, err)
+		}
+	}
+}

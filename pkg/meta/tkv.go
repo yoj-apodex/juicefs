@@ -659,9 +659,10 @@ func newStatsFlushToken() int64 {
 
 // statsAckKey records the token of the last counter delta a session applied.
 // It is written in the same transaction as the counter, so retrying an
-// ambiguous commit with the same token is idempotent.
-func (m *kvMeta) statsAckKey(name string) []byte {
-	return m.fmtKey("XFL", name, m.sid)
+// ambiguous commit with the same token is idempotent. doCleanStaleSession
+// removes these keys when the session ends.
+func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
+	return m.fmtKey("XFL", name, sid)
 }
 
 func (m *kvMeta) doFlushStats() {
@@ -813,14 +814,19 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
-	} else {
-		if !m.getFormat().ChangeLog {
-			return m.deleteKeys(m.sessionKey(sid), m.legacySessionKey(sid), m.sessionInfoKey(sid))
+	} else if !m.getFormat().ChangeLog {
+		keys := [][]byte{
+			m.sessionKey(sid), m.legacySessionKey(sid), m.sessionInfoKey(sid),
+			m.statsAckKey(sid, usedSpace), m.statsAckKey(sid, totalInodes),
 		}
+		return m.deleteKeys(keys...)
+	} else {
 		return m.txn(ctx, func(tx *kvTxn) error {
 			tx.delete(m.sessionKey(sid))
 			tx.delete(m.legacySessionKey(sid))
 			tx.delete(m.sessionInfoKey(sid))
+			tx.delete(m.statsAckKey(sid, usedSpace))
+			tx.delete(m.statsAckKey(sid, totalInodes))
 			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
 			return nil
 		})
@@ -1237,7 +1243,7 @@ func (m *kvMeta) incrCounterCtx(ctx Context, name string, value int64) (int64, e
 func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) (int64, error) {
 	var new int64
 	key := m.counterKey(name)
-	ackKey := m.statsAckKey(name)
+	ackKey := m.statsAckKey(m.sid, name)
 	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
 		if parseCounter(tx.get(ackKey)) == token {
