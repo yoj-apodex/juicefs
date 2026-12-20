@@ -179,6 +179,11 @@ func (tx *tikvTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, hand
 		if !handler(it.Key(), it.Value()) {
 			break
 		}
+		if limit > 0 && n >= limit {
+			// Do not advance past the requested limit: client-go's Scanner.Next
+			// would otherwise issue a speculative Scan RPC for the next batch.
+			break
+		}
 		if err := it.Next(); err != nil {
 			panic(err)
 		}

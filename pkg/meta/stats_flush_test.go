@@ -1792,6 +1792,19 @@ func TestStatsFlushCloseDeadlineSharedWithBackground(t *testing.T) {
 	if v := atomic.LoadInt64(&km.newSpace); v != 4096 {
 		t.Fatalf("newSpace = %d after deadline, want 4096 preserved", v)
 	}
+	waitStatsLockFree(t, km)
+}
+
+func waitStatsLockFree(t *testing.T, km *kvMeta) {
+	t.Helper()
+	wait := time.Now().Add(2 * time.Second)
+	for !km.tryLockStats() {
+		if time.Now().After(wait) {
+			t.Fatal("fsStatsLock not released after CloseSession")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	km.unlockStats()
 }
 
 func TestStatsFlushCloseStopsBackgroundFlushAtBudget(t *testing.T) {
@@ -1846,6 +1859,7 @@ func TestStatsFlushCloseStopsBackgroundFlushAtBudget(t *testing.T) {
 	if v := atomic.LoadInt64(&km.newSpace); v != 4096 {
 		t.Fatalf("newSpace = %d, want 4096 preserved", v)
 	}
+	waitStatsLockFree(t, km)
 }
 
 type reentrantFlushEngine struct {
@@ -2604,5 +2618,142 @@ func TestStatsFlushCleanupTransactionsBounded(t *testing.T) {
 	}
 	if got, want := client.calls.Load(), int64(statsFlushRetries+1); got > want {
 		t.Fatalf("cleanup txn calls = %d, want <= %d (one scan + statsFlushRetries)", got, want)
+	}
+}
+
+type blockingSimpleTxnClient struct {
+	tkvClient
+	release chan struct{}
+}
+
+func (c *blockingSimpleTxnClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	<-c.release
+	return c.tkvClient.simpleTxn(ctx, f, retry)
+}
+
+func TestStatsFlushCleanupCursorLoadBounded(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	client := &blockingSimpleTxnClient{tkvClient: km.client, release: make(chan struct{})}
+	km.client = client
+	done := make(chan error, 1)
+	go func() {
+		done <- km.cleanupStatsAckLocal(Background(), time.Now().Add(-time.Hour).Unix(), time.Now().Unix())
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cleanupStatsAckLocal: %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(client.release)
+		<-done
+		t.Fatal("cleanup cursor load blocked in simpleTxn")
+	}
+}
+
+func TestStatsFlushCloseFlushesCleanupDeltas(t *testing.T) {
+	conf := DefaultConf()
+	conf.Sid = 444
+	_, km := newStatsFlushTestMeta(t, conf)
+	if err := km.NewSession(true); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	const ino Ino = 54321
+	attr := &Attr{Typ: TypeFile, Mode: 0644, Length: 8192, Nlink: 1}
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.inodeKey(ino), km.marshal(attr))
+		tx.set(km.sustainedKey(km.sid, ino), []byte{1})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed sustained: %v", err)
+	}
+	if err := km.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if v := atomic.LoadInt64(&km.newSpace); v != 0 {
+		t.Fatalf("newSpace after CloseSession = %d, want 0 (cleanup delta flushed)", v)
+	}
+	if v := atomic.LoadInt64(&km.newInodes); v != 0 {
+		t.Fatalf("newInodes after CloseSession = %d, want 0 (cleanup delta flushed)", v)
+	}
+	sp, err := km.getCounter(usedSpace)
+	if err != nil {
+		t.Fatalf("get usedSpace: %v", err)
+	}
+	in, err := km.getCounter(totalInodes)
+	if err != nil {
+		t.Fatalf("get totalInodes: %v", err)
+	}
+	if sp != -8192 || in != -1 {
+		t.Fatalf("counters after CloseSession = %d/%d, want -8192/-1", sp, in)
+	}
+}
+
+type ignoreCtxFlushClient struct {
+	tkvClient
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *ignoreCtxFlushClient) shouldRetry(error) bool { return false }
+
+func (c *ignoreCtxFlushClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return errors.New("injected ignored-ctx backend error")
+}
+
+func TestStatsFlushCloseBoundedWhenBackendIgnoresContext(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	oldTimeout := statsFlushTimeout
+	statsFlushShutdownBudget = 100 * time.Millisecond
+	statsFlushTimeout = 100 * time.Millisecond
+	t.Cleanup(func() {
+		statsFlushShutdownBudget = oldBudget
+		statsFlushTimeout = oldTimeout
+	})
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.updateStats(4096, 0)
+	client := &ignoreCtxFlushClient{
+		tkvClient: km.client,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	km.client = client
+	done := make(chan error, 1)
+	go func() { done <- km.CloseSession() }()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		close(client.release)
+		t.Fatal("flush did not start")
+	}
+	start := time.Now()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		close(client.release)
+		wait := time.Now().Add(time.Second)
+		for !km.tryLockStats() {
+			if time.Now().After(wait) {
+				t.Fatal("fsStatsLock not released after backend returned")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		km.unlockStats()
+		if err != nil {
+			t.Fatalf("CloseSession = %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("CloseSession took %s with 100ms budget", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(client.release)
+		<-done
+		t.Fatal("CloseSession blocked on ctx-ignoring backend past shutdown budget")
 	}
 }

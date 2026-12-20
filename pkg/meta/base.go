@@ -1062,10 +1062,12 @@ func (m *baseMeta) CloseSession() error {
 	// lock cannot be acquired within the remaining shutdown budget, skip the
 	// cleanup and leave the session for stale-session cleanup.
 	var err error
+	cleaned := false
 	if m.sid > 0 && !m.conf.ReadOnly {
 		if !m.lockReviveBefore(deadline) {
 			logger.Warnf("Skip clean stale session %d: revive lock busy before shutdown deadline", m.sid)
 		} else {
+			cleaned = true
 			done := make(chan error, 1)
 			go func() {
 				cleanErr := m.en.doCleanStaleSession(m.sid)
@@ -1081,6 +1083,14 @@ func (m *baseMeta) CloseSession() error {
 			case <-time.After(time.Until(deadline)):
 				logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
 			}
+		}
+	}
+	// Cleanup can release sustained inodes and emit new stats/quota deltas;
+	// flush again so those deltas are not left only in memory.
+	if cleaned {
+		flushErr = m.flushSessionBefore(deadline)
+		if flushErr != nil {
+			logger.Warnf("flush session %d after cleanup: %s", m.sid, flushErr)
 		}
 	}
 	m.sessWG.WaitBefore(deadline, "wait for session workers")

@@ -857,34 +857,64 @@ func (m *kvMeta) scanRange(ctx Context, prefix, end, start []byte, fetchLimit in
 	if len(start) == 0 {
 		start = prefix
 	}
-	var values map[string][]byte
-	var last []byte
-	var visited int
+	type scanResult struct {
+		values  map[string][]byte
+		last    []byte
+		visited int
+		err     error
+	}
 	tctx := WrapWithTimeout(ctx, statsFlushTimeout)
 	defer tctx.Cancel()
-	err := m.client.txn(tctx, func(tx *kvTxn) error {
-		// Reset on every callback invocation: FDB may retry the closure.
-		values = make(map[string][]byte)
-		last = nil
-		visited = tx.scanLimited(start, end, keysOnly, fetchLimit, func(k, v []byte) bool {
-			last = append(last[:0], k...)
-			if filter == nil || filter(k, v) {
-				values[string(k)] = v
+	ch := make(chan scanResult, 1)
+	go func() {
+		var values map[string][]byte
+		var last []byte
+		var visited int
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				if e, ok := r.(error); ok {
+					err = e
+				} else {
+					err = fmt.Errorf("scan range panic: %v", r)
+				}
 			}
-			return true
-		})
-		if visited < fetchLimit {
+			res := scanResult{values: values, last: last, visited: visited, err: err}
+			if err == nil && last != nil {
+				res.last = cursorAfter(last)
+			}
+			ch <- res
+		}()
+		err = m.client.txn(tctx, func(tx *kvTxn) error {
+			// Reset on every callback invocation: FDB may retry the closure.
+			values = make(map[string][]byte)
 			last = nil
+			visited = tx.scanLimited(start, end, keysOnly, fetchLimit, func(k, v []byte) bool {
+				last = append(last[:0], k...)
+				if filter == nil || filter(k, v) {
+					values[string(k)] = v
+				}
+				return true
+			})
+			if visited < fetchLimit {
+				last = nil
+			}
+			return nil
+		}, 0)
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, nil, 0, res.err
 		}
-		return nil
-	}, 0)
-	if err != nil {
-		return nil, nil, 0, err
+		return res.values, res.last, res.visited, nil
+	case <-tctx.Done():
+		// TiKV client-go's Scanner.Next uses context.Background internally, so a
+		// backend call can outlive the cleanup deadline. Abandon the read-only
+		// scan instead of blocking cleanup; the goroutine finishes on its own
+		// and sends to the buffered channel.
+		return nil, nil, 0, tctx.Err()
 	}
-	if last == nil {
-		return values, nil, visited, nil
-	}
-	return values, cursorAfter(last), visited, nil
 }
 
 func (m *kvMeta) statsCursorKey(name string) []byte {
@@ -894,15 +924,19 @@ func (m *kvMeta) statsCursorKey(name string) []byte {
 // Cleanup leadership rotates between mounts, so cursors are persisted in the
 // shared metadata store instead of process memory. Each pass resumes where the
 // previous leader stopped and resets to the prefix start after reaching its end.
-func (m *kvMeta) loadStatsCursor(name string, prefix []byte) []byte {
-	v, err := m.get(m.statsCursorKey(name))
-	if err != nil || len(v) == 0 {
+func (m *kvMeta) loadStatsCursor(ctx Context, name string, prefix []byte) ([]byte, error) {
+	key := m.statsCursorKey(name)
+	var v []byte
+	if err := m.cleanupTxn(ctx, func(tx *kvTxn) error {
+		v = tx.get(key)
 		return nil
+	}); err != nil {
+		return nil, err
 	}
-	if !bytes.HasPrefix(v, prefix) {
-		return nil
+	if len(v) == 0 || !bytes.HasPrefix(v, prefix) {
+		return nil, nil
 	}
-	return v
+	return v, nil
 }
 
 func (m *kvMeta) saveStatsCursor(ctx Context, name string, cursor []byte) {
@@ -1105,7 +1139,10 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 
 func (m *kvMeta) cleanupStatsAckLocal(ctx Context, cutoff, now int64) error {
 	prefix := m.fmtKey("XFM")
-	loaded := m.loadStatsCursor("XFM", prefix)
+	loaded, err := m.loadStatsCursor(ctx, "XFM", prefix)
+	if err != nil {
+		return err
+	}
 	cursor := loaded
 	defer func() {
 		if !bytes.Equal(loaded, cursor) {
@@ -1179,7 +1216,10 @@ func (m *kvMeta) cleanupStatsAckLocal(ctx Context, cutoff, now int64) error {
 // upgrade). It is bounded and resumable like the other cleanup passes.
 func (m *kvMeta) cleanupStatsAckOrphans(ctx Context, now int64) error {
 	prefix := m.fmtKey("XFL")
-	loaded := m.loadStatsCursor("XFL", prefix)
+	loaded, err := m.loadStatsCursor(ctx, "XFL", prefix)
+	if err != nil {
+		return err
+	}
 	cursor := loaded
 	defer func() {
 		if !bytes.Equal(loaded, cursor) {

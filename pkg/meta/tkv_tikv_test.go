@@ -21,9 +21,12 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/tikv/client-go/v2/tikv"
@@ -351,5 +354,104 @@ func TestStatsCounterTxnMethodTagged(t *testing.T) {
 	tagged := Background().WithValue(txMethodKey{}, capture.method)
 	if !isCounterTxn(tagged) {
 		t.Fatalf("incrStatsCounter method %q is not recognized by isCounterTxn", capture.method)
+	}
+}
+
+type limitErrIter struct {
+	keys      [][]byte
+	i         int
+	nextCalls int
+}
+
+func (it *limitErrIter) Valid() bool   { return it.i < len(it.keys) }
+func (it *limitErrIter) Key() []byte   { return it.keys[it.i] }
+func (it *limitErrIter) Value() []byte { return []byte("v") }
+func (it *limitErrIter) Close()        {}
+
+func (it *limitErrIter) Next() error {
+	it.nextCalls++
+	if it.nextCalls >= len(it.keys) {
+		return errors.New("injected Next error past limit")
+	}
+	it.i++
+	return nil
+}
+
+func TestTikvScanLimitedDoesNotPrefetchPastLimit(t *testing.T) {
+	oldIter := tikvIterWithBatch
+	t.Cleanup(func() { tikvIterWithBatch = oldIter })
+	tikvIterWithBatch = func(_ *tikvTxn, begin, end []byte, keysOnly bool, batch int) kvIterator {
+		return &limitErrIter{keys: [][]byte{[]byte("a"), []byte("b")}}
+	}
+	tx := &tikvTxn{}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("scanLimited called Next past the limit: %v", r)
+		}
+	}()
+	if n := tx.scanLimited([]byte("a"), []byte("z"), false, 2, func(k, v []byte) bool { return true }); n != 2 {
+		t.Fatalf("visited = %d, want 2", n)
+	}
+}
+
+type scanRangeFakeClient struct {
+	tkvClient
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *scanRangeFakeClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	defer c.once.Do(func() { close(c.done) })
+	return f(&kvTxn{&tikvTxn{ctx: ctx}, retry})
+}
+
+type blockingNextIter struct {
+	release chan struct{}
+	i       int
+}
+
+func (it *blockingNextIter) Valid() bool   { return it.i < 2 }
+func (it *blockingNextIter) Key() []byte   { return []byte{byte('a' + it.i)} }
+func (it *blockingNextIter) Value() []byte { return []byte("v") }
+func (it *blockingNextIter) Close()        {}
+func (it *blockingNextIter) Next() error {
+	<-it.release
+	it.i++
+	return nil
+}
+
+func TestTikvScanRangeBoundedByTimeout(t *testing.T) {
+	oldIter := tikvIterWithBatch
+	oldTimeout := statsFlushTimeout
+	statsFlushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() {
+		tikvIterWithBatch = oldIter
+		statsFlushTimeout = oldTimeout
+	})
+	release := make(chan struct{})
+	tikvIterWithBatch = func(_ *tikvTxn, begin, end []byte, keysOnly bool, batch int) kvIterator {
+		return &blockingNextIter{release: release}
+	}
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	client := &scanRangeFakeClient{tkvClient: km.client, done: make(chan struct{})}
+	km.client = client
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := km.scanRange(Background(), []byte("XFE"), []byte("XFF"), nil, 10, true, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		close(release)
+		<-client.done
+		if err == nil {
+			t.Fatal("scanRange = nil, want timeout error")
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(release)
+		<-client.done
+		<-done
+		t.Fatal("scanRange blocked past statsFlushTimeout")
 	}
 }

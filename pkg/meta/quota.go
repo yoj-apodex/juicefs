@@ -384,8 +384,32 @@ func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
 		return context.DeadlineExceeded
 	}
 	if f, ok := m.en.(interface{ flushStatsUntil(time.Time) error }); ok {
-		defer m.unlockStats()
-		return f.flushStatsUntil(deadline)
+		if deadline.IsZero() {
+			defer m.unlockStats()
+			return f.flushStatsUntil(deadline)
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			m.unlockStats()
+			return context.DeadlineExceeded
+		}
+		// Some KV clients (FDB, Badger) ignore the transaction context, so run
+		// the drain in a goroutine and return at the deadline. The goroutine
+		// keeps fsStatsLock until the engine call actually returns.
+		done := make(chan error, 1)
+		go func() {
+			err := f.flushStatsUntil(deadline)
+			m.unlockStats()
+			done <- err
+		}()
+		timer := time.NewTimer(rem)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			return err
+		case <-timer.C:
+			return context.DeadlineExceeded
+		}
 	}
 	if deadline.IsZero() {
 		defer m.unlockStats()
