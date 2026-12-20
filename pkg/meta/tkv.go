@@ -805,14 +805,22 @@ func (m *kvMeta) statsAckTombstoneKey(sid uint64) []byte {
 }
 
 func (m *kvMeta) statsAckSid() uint64 {
-	if m.sid > 0 {
+	if m.sid > 0 && !m.localStatsSession.Load() {
 		return m.sid
 	}
 	return m.statsLocalSid
 }
 
 func (m *kvMeta) deleteStatsAck(deadline time.Time) error {
+	return m.deleteStatsAckEpoch(deadline, m.sessionEpoch.Load())
+}
+
+func (m *kvMeta) deleteStatsAckEpoch(deadline time.Time, epoch uint64) error {
 	if m.conf.ReadOnly {
+		return nil
+	}
+	if m.sessionEpoch.Load() != epoch {
+		// A newer session already started on this Meta; leave its ack keys.
 		return nil
 	}
 	timeout := statsFlushTimeout
@@ -829,6 +837,13 @@ func (m *kvMeta) deleteStatsAck(deadline time.Time) error {
 	ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), timeout)
 	defer ctx.Cancel()
 	return m.txn(ctx, func(tx *kvTxn) error {
+		if m.sessionEpoch.Load() != epoch {
+			return nil
+		}
+		if m.sid > 0 && !m.localStatsSession.Load() && len(tx.get(m.sessionKey(m.sid))) > 0 {
+			// The session was revived or recreated; keep its ack keys.
+			return nil
+		}
 		tomb := m.statsAckTombstoneKey(sid)
 		if ts, ok := parseTombstoneTime(tx.get(tomb)); ok {
 			tx.delete(m.statsTombstoneExpiryKey(ts, sid))
@@ -1060,9 +1075,15 @@ func (m *kvMeta) acquireCleanupLease(ctx Context, now time.Time) (uint64, bool, 
 	err := m.cleanupTxn(ctx, func(tx *kvTxn) error {
 		acquired = false
 		cur := tx.get(key)
+		nowUnix := statsNow().Unix()
 		if len(cur) >= 16 {
 			exp := int64(binary.BigEndian.Uint64(cur[:8]))
-			if statsNow().Unix() < exp {
+			// Ignore corrupt or far-future lease values so a single bad row
+			// cannot disable cleanup indefinitely.
+			if exp > nowUnix+int64(2*statsAckCleanupLeaseTTL/time.Second) {
+				exp = 0
+			}
+			if nowUnix < exp {
 				return nil
 			}
 		}

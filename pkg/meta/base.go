@@ -295,9 +295,11 @@ type baseMeta struct {
 	reviveMu     chan struct{} // serialize session revival with CloseSession cleanup
 	aclCache     aclAPI.Cache
 
-	sessCtxMu sync.RWMutex
-	sessCtx   Context
-	sessWG    sessionWaitGroup
+	sessCtxMu         sync.RWMutex
+	sessCtx           Context
+	sessionEpoch      atomic.Uint64
+	localStatsSession atomic.Bool
+	sessWG            sessionWaitGroup
 
 	dSliceMu sync.Mutex
 	dSliceWG sessionWaitGroup
@@ -788,6 +790,8 @@ func (m *baseMeta) currentSessionInfo() []byte {
 }
 
 func (m *baseMeta) NewSession(record bool) error {
+	m.localStatsSession.Store(!record)
+	m.sessionEpoch.Add(1)
 	m.setSessCtx(Background())
 	ctx := m.getSessCtx()
 	go m.refresh(ctx)
@@ -997,7 +1001,7 @@ func (m *baseMeta) refresh(ctx Context) {
 		if m.umounting.Load() {
 			return
 		}
-		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
+		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 && !m.localStatsSession.Load() {
 			if !m.lockReviveBefore(time.Now().Add(statsFlushTimeout)) {
 				if m.umounting.Load() {
 					return
@@ -1086,7 +1090,7 @@ func (m *baseMeta) CloseSession() error {
 	// cleanup and leave the session for stale-session cleanup.
 	var err error
 	cleaned := false
-	if m.sid > 0 && !m.conf.ReadOnly {
+	if m.sid > 0 && !m.conf.ReadOnly && !m.localStatsSession.Load() {
 		if !m.lockReviveBefore(deadline) {
 			logger.Warnf("Skip clean stale session %d: revive lock busy before shutdown deadline", m.sid)
 		} else {
@@ -1118,12 +1122,15 @@ func (m *baseMeta) CloseSession() error {
 	}
 	m.sessWG.WaitBefore(deadline, "wait for session workers")
 	if !m.conf.ReadOnly && flushErr == nil {
-		if cleaner, ok := m.en.(interface{ deleteStatsAck(time.Time) error }); ok {
+		if cleaner, ok := m.en.(interface {
+			deleteStatsAckEpoch(time.Time, uint64) error
+		}); ok {
+			epoch := m.sessionEpoch.Load()
 			if rem := time.Until(deadline); rem <= 0 {
 				logger.Warnf("Skip delete stats ack keys for session %d: shutdown budget exhausted", m.sid)
 			} else {
 				done := make(chan error, 1)
-				go func() { done <- cleaner.deleteStatsAck(deadline) }()
+				go func() { done <- cleaner.deleteStatsAckEpoch(deadline, epoch) }()
 				timer := time.NewTimer(rem)
 				select {
 				case cleanErr := <-done:

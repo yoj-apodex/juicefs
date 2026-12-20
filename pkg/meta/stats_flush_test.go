@@ -2989,7 +2989,7 @@ func (c *leaseRetryClient) txn(ctx context.Context, f func(*kvTxn) error, retry 
 			return err
 		}
 		val := make([]byte, 16)
-		binary.BigEndian.PutUint64(val[:8], uint64(statsNow().Add(time.Minute).Unix()))
+		binary.BigEndian.PutUint64(val[:8], uint64(statsNow().Add(5*time.Second).Unix()))
 		binary.BigEndian.PutUint64(val[8:], 999)
 		if err := c.tkvClient.txn(ctx, func(tx *kvTxn) error {
 			tx.set(c.key, val)
@@ -3147,4 +3147,90 @@ func TestRefreshDoesNotBlockForeverOnStuckReviveLock(t *testing.T) {
 		t.Fatal("refresh blocked on revive lock despite canceled ctx")
 	}
 	b.unlockRevive()
+}
+
+func TestStatsFlushCleanupLeaseIgnoresCorruptFarFuture(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	key := km.statsCursorKey("cleanupLease")
+	bad := make([]byte, 16)
+	binary.BigEndian.PutUint64(bad[:8], 1<<62)
+	binary.BigEndian.PutUint64(bad[8:], 1)
+	if err := km.setValue(key, bad); err != nil {
+		t.Fatalf("seed lease: %s", err)
+	}
+	tok, ok, err := km.acquireCleanupLease(Background(), time.Now())
+	if err != nil || !ok {
+		t.Fatalf("acquire over corrupt lease = ok:%v err:%v, want acquired", ok, err)
+	}
+	km.releaseCleanupLease(tok)
+}
+
+func TestStatsFlushRecordFalseWithConfSidUsesLocalNamespace(t *testing.T) {
+	conf := DefaultConf()
+	conf.Sid = 42
+	conf.StatsFlushPeriod = time.Hour
+	_, km := newStatsFlushTestMeta(t, conf)
+	if err := km.NewSession(false); err != nil {
+		t.Fatalf("NewSession: %s", err)
+	}
+	defer func() {
+		if err := km.CloseSession(); err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+	}()
+	if got := km.statsAckSid(); got != km.statsLocalSid {
+		t.Fatalf("statsAckSid = %d, want local sid %d", got, km.statsLocalSid)
+	}
+	localAck := km.statsAckKey(km.statsAckSid(), usedSpace)
+	if !bytes.HasPrefix(localAck, km.fmtKey("XFM")) {
+		t.Fatalf("record=false ack key = %q, want XFM", localAck)
+	}
+	// Another recorded session with the same sid keeps its XFL ack and row.
+	recordedAck := km.statsAckKey(42, usedSpace)
+	expire := time.Now().Add(time.Hour).Unix()
+	if err := km.setValue(recordedAck, packCounter(999)); err != nil {
+		t.Fatalf("seed recorded ack: %s", err)
+	}
+	if err := km.setValue(km.sessionKey(42), km.packInt64(expire)); err != nil {
+		t.Fatalf("seed recorded session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	km.doFlushStats()
+	if v, err := km.get(localAck); err != nil || len(v) == 0 {
+		t.Fatalf("local ack after flush = %v err=%v, want present", v, err)
+	}
+	if v, err := km.get(recordedAck); err != nil || parseStatsAckToken(v) != 999 {
+		t.Fatalf("recorded ack after local flush = %v err=%v, want unchanged 999", v, err)
+	}
+}
+
+func TestStatsFlushDeleteAckSkipsReusedSessionOrRow(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(77)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	ack := km.statsAckKey(sid, usedSpace)
+	if err := km.setValue(ack, packCounter(123)); err != nil {
+		t.Fatalf("seed ack: %s", err)
+	}
+	// Session row exists: deleteStatsAck must not remove a live session's ack.
+	if err := km.deleteStatsAck(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("deleteStatsAck: %v", err)
+	}
+	if v, err := km.get(ack); err != nil || len(v) == 0 {
+		t.Fatalf("ack after delete with live session = %v err=%v, want kept", v, err)
+	}
+	// A newer session epoch also keeps the ack.
+	epoch := km.sessionEpoch.Load()
+	km.sessionEpoch.Add(1)
+	if err := km.deleteStatsAckEpoch(time.Now().Add(time.Second), epoch); err != nil {
+		t.Fatalf("deleteStatsAckEpoch: %v", err)
+	}
+	if v, err := km.get(ack); err != nil || len(v) == 0 {
+		t.Fatalf("ack after delete with stale epoch = %v err=%v, want kept", v, err)
+	}
 }
