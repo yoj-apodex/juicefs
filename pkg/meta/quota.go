@@ -18,6 +18,7 @@ package meta
 
 import (
 	"fmt"
+	"math/rand"
 	"sort"
 	"strconv"
 	"sync"
@@ -249,9 +250,36 @@ func (m *baseMeta) doFlushDirStat() {
 	}
 }
 
+// statsFlushDelay is overridable in tests so phase and cancellation can be
+// exercised deterministically.
+var statsFlushDelay = func(period time.Duration) time.Duration {
+	return time.Duration(rand.Int63n(int64(period)))
+}
+
 func (m *baseMeta) flushStats(ctx Context) {
 	defer m.sessWG.Done()
-	ticker := time.NewTicker(time.Second)
+	period := m.conf.StatsFlushPeriod
+	if period < time.Second {
+		period = time.Second
+	}
+
+	if period > time.Second {
+		// Spread the atomic counter updates of sessions started together.
+		// The wait must stay cancelable: CloseSession cancels ctx and waits on
+		// sessWG, a bare sleep would hold it for up to one whole period.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(statsFlushDelay(period)):
+		}
+		// Flush once as soon as the phase is reached instead of after a full
+		// period, so the first flush lands in [0, P) rather than [P, 2P).
+		m.doFlushStats()
+	}
+
+	// The ticker is created after the first flush, otherwise the phase would
+	// drift toward P and a second flush could happen right after the first.
+	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	for {
 		select {

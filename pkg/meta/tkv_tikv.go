@@ -355,6 +355,15 @@ func (c *tikvClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 	return nil
 }
 
+// isCounterTxn reports whether ctx increments a single-key counter. Such
+// transactions may be retried with the same delta by doFlushStats, so they must
+// use plain 2PC: with 1PC/async commit a client error can leave the commit
+// applied and the next attempt would apply the increment twice.
+func isCounterTxn(ctx context.Context) bool {
+	name, _ := ctx.Value(txMethodKey{}).(string)
+	return strings.HasPrefix(name, "incrCounter:")
+}
+
 func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (err error) {
 	var opts []tikv.TxnOption
 	if val := ctx.Value(txSessionKey{}); val != nil {
@@ -379,8 +388,13 @@ func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 		return err
 	}
 	if !tx.IsReadOnly() {
-		tx.SetEnable1PC(true)
-		tx.SetEnableAsyncCommit(true)
+		// Counters are incremented relative to their current value. With
+		// 1PC/async commit a client error can leave the commit applied, and a
+		// retry would add the same delta again. Use plain 2PC for them.
+		if !isCounterTxn(ctx) {
+			tx.SetEnable1PC(true)
+			tx.SetEnableAsyncCommit(true)
+		}
 		err = tx.Commit(ctx)
 	}
 	return err

@@ -84,6 +84,11 @@ func TestHandleSysMountArgs(t *testing.T) {
 			false,
 		},
 		{
+			[]string{"/mount.juicefs", "memkv://", "/jfs", "-o", "stats-flush-period=5s"},
+			"juicefs mount -d --stats-flush-period=5s memkv:// /jfs",
+			false,
+		},
+		{
 			[]string{"/mount.juicefs", "memkv://", "/jfs", "-o", "verbose"},
 			"juicefs mount -d --verbose memkv:// /jfs",
 			false,

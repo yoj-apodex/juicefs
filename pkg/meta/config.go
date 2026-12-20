@@ -49,6 +49,7 @@ type Config struct {
 	Subdir             string
 	AtimeMode          string
 	DirStatFlushPeriod time.Duration
+	StatsFlushPeriod   time.Duration
 	SkipDirMtime       time.Duration
 	Sid                uint64
 	SortDir            bool
@@ -57,7 +58,7 @@ type Config struct {
 }
 
 func DefaultConf() *Config {
-	return &Config{Retries: 10, MaxDeletes: 2, Heartbeat: 12 * time.Second, AtimeMode: NoAtime, DirStatFlushPeriod: 1 * time.Second}
+	return &Config{Retries: 10, MaxDeletes: 2, Heartbeat: 12 * time.Second, AtimeMode: NoAtime, DirStatFlushPeriod: 1 * time.Second, StatsFlushPeriod: 1 * time.Second}
 }
 
 func (c *Config) SelfCheck() {
@@ -71,6 +72,16 @@ func (c *Config) SelfCheck() {
 	if c.Heartbeat > time.Minute*10 {
 		logger.Warnf("heartbeat should not be greater than 10 minutes")
 		c.Heartbeat = time.Minute * 10
+	}
+	if c.StatsFlushPeriod <= 0 {
+		c.StatsFlushPeriod = time.Second
+	}
+	if c.StatsFlushPeriod < time.Second {
+		logger.Warnf("stats-flush-period should not be less than 1 second, clamp to 1s")
+		c.StatsFlushPeriod = time.Second
+	}
+	if c.StatsFlushPeriod > time.Minute {
+		logger.Warnf("stats-flush-period %s is larger than 60s, the unflushed stats window grows", c.StatsFlushPeriod)
 	}
 }
 

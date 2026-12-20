@@ -1,0 +1,362 @@
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package meta
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// overrideStatsFlushDelay replaces statsFlushDelay for the duration of a test.
+// It must be called before the flush goroutine starts and restored only after
+// that goroutine has exited.
+func overrideStatsFlushDelay(t *testing.T, fn func(time.Duration) time.Duration) {
+	t.Helper()
+	old := statsFlushDelay
+	statsFlushDelay = fn
+	t.Cleanup(func() { statsFlushDelay = old })
+}
+
+func newStatsFlushTestMeta(t *testing.T, conf *Config) (*baseMeta, *kvMeta) {
+	t.Helper()
+	_ = os.Remove(settingPath)
+	m, err := newKVMeta("memkv", "jfs-stats-flush-test", conf)
+	if err != nil {
+		t.Fatalf("create meta: %s", err)
+	}
+	km := m.(*kvMeta)
+	if err := m.Reset(); err != nil {
+		t.Fatalf("reset meta: %s", err)
+	}
+	if err := m.Init(&Format{Name: "test", DirStats: true}, true); err != nil {
+		t.Fatalf("init format: %s", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(settingPath) })
+	return km.baseMeta, km
+}
+
+func TestDefaultStatsFlushPeriodIsOneSecond(t *testing.T) {
+	conf := DefaultConf()
+	if conf.StatsFlushPeriod != time.Second {
+		t.Fatalf("default StatsFlushPeriod = %s, want 1s", conf.StatsFlushPeriod)
+	}
+}
+
+func TestSelfCheckStatsFlushPeriod(t *testing.T) {
+	cases := []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"zero", 0, time.Second},
+		{"negative", -time.Second, time.Second},
+		{"too small", 50 * time.Millisecond, time.Second},
+		{"default", time.Second, time.Second},
+		{"ten seconds", 10 * time.Second, 10 * time.Second},
+		{"max", 30 * time.Second, 30 * time.Second},
+		{"over one minute stays set", 2 * time.Minute, 2 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Config{StatsFlushPeriod: tc.in}
+			c.SelfCheck()
+			if c.StatsFlushPeriod != tc.want {
+				t.Fatalf("SelfCheck(%s) = %s, want %s", tc.in, c.StatsFlushPeriod, tc.want)
+			}
+		})
+	}
+}
+
+func TestStatsFlushFirstFlushTimeAndInterval(t *testing.T) {
+	const period = 2 * time.Second
+	conf := DefaultConf()
+	conf.StatsFlushPeriod = period
+	base, km := newStatsFlushTestMeta(t, conf)
+
+	delay := 300 * time.Millisecond
+	overrideStatsFlushDelay(t, func(time.Duration) time.Duration { return delay })
+
+	var mu sync.Mutex
+	var times []time.Time
+	km.en = &recordingEngine{engine: km, calls: &times, mu: &mu}
+
+	ctx := Background()
+	base.sessWG.Add(1)
+	start := time.Now()
+	go base.flushStats(ctx)
+
+	deadline := time.Now().Add(period + 1500*time.Millisecond)
+	for {
+		mu.Lock()
+		n := len(times)
+		mu.Unlock()
+		if n >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx.Cancel()
+	base.sessWG.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) < 2 {
+		t.Fatalf("got %d flushes, want at least 2", len(times))
+	}
+	first := times[0].Sub(start)
+	if first < delay-50*time.Millisecond || first > delay+period/2 {
+		t.Fatalf("first flush at %s, want close to %s", first, delay)
+	}
+	// The ticker is created after the first flush returns, so the gap is
+	// period plus the duration of the first flush; it must not be 2*period.
+	gap := times[1].Sub(times[0])
+	if gap < period || gap > period+2*time.Second {
+		t.Fatalf("gap between first and second flush = %s, want >= %s and <= %s", gap, period, period+2*time.Second)
+	}
+}
+
+func TestStatsFlushWaitIsCancelable(t *testing.T) {
+	conf := DefaultConf()
+	conf.StatsFlushPeriod = 30 * time.Second
+	base, _ := newStatsFlushTestMeta(t, conf)
+
+	overrideStatsFlushDelay(t, func(time.Duration) time.Duration { return 10 * time.Second })
+
+	ctx := Background()
+	base.sessWG.Add(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		base.flushStats(ctx)
+	}()
+
+	// Let the goroutine enter the wait on the randomized phase.
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	ctx.Cancel()
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("flushStats returned %s after cancel, want immediate", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("flushStats did not return within 500ms after cancel")
+	}
+}
+
+func TestStatsFlushDefaultPeriodDoesNotWaitForPhase(t *testing.T) {
+	conf := DefaultConf()
+	conf.StatsFlushPeriod = time.Second
+	base, km := newStatsFlushTestMeta(t, conf)
+
+	overrideStatsFlushDelay(t, func(time.Duration) time.Duration {
+		panic("statsFlushDelay must not be called for the default 1s period")
+	})
+
+	var mu sync.Mutex
+	var times []time.Time
+	km.en = &recordingEngine{engine: km, calls: &times, mu: &mu}
+
+	ctx := Background()
+	base.sessWG.Add(1)
+	start := time.Now()
+	go base.flushStats(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(times)
+		mu.Unlock()
+		if n >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx.Cancel()
+	base.sessWG.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) == 0 {
+		t.Fatalf("no flush with default 1s period")
+	}
+	if d := times[0].Sub(start); d < 900*time.Millisecond || d > 1500*time.Millisecond {
+		t.Fatalf("first flush at %s, want about 1s", d)
+	}
+}
+
+func TestStatsFlushPeriodControlsCounterUpdate(t *testing.T) {
+	removeSetting := func() { _ = os.Remove(settingPath) }
+
+	t.Run("short period updates counter", func(t *testing.T) {
+		removeSetting()
+		conf := DefaultConf()
+		conf.StatsFlushPeriod = time.Second
+		base, km := newStatsFlushTestMeta(t, conf)
+		overrideStatsFlushDelay(t, func(time.Duration) time.Duration { return 0 })
+
+		km.updateStats(1024, 1)
+		ctx := Background()
+		base.sessWG.Add(1)
+		go base.flushStats(ctx)
+
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for {
+			if v, err := km.getCounter(usedSpace); err == nil && v >= 1024 {
+				break
+			}
+			if time.Now().After(deadline) {
+				ctx.Cancel()
+				base.sessWG.Wait()
+				t.Fatalf("counter not updated within 1.5s for 1s period")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		ctx.Cancel()
+		base.sessWG.Wait()
+	})
+
+	t.Run("long period does not update early", func(t *testing.T) {
+		removeSetting()
+		conf := DefaultConf()
+		conf.StatsFlushPeriod = 10 * time.Second
+		base, km := newStatsFlushTestMeta(t, conf)
+		overrideStatsFlushDelay(t, func(time.Duration) time.Duration { return 5 * time.Second })
+
+		km.updateStats(2048, 1)
+		ctx := Background()
+		base.sessWG.Add(1)
+		go base.flushStats(ctx)
+
+		time.Sleep(200 * time.Millisecond)
+		if v, err := km.getCounter(usedSpace); err != nil || v != 0 {
+			ctx.Cancel()
+			base.sessWG.Wait()
+			t.Fatalf("counter changed before phase reached: v=%d err=%v", v, err)
+		}
+		ctx.Cancel()
+		base.sessWG.Wait()
+	})
+}
+
+func TestStatsFlushBoundedRetries(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	oldRetries := statsFlushRetries
+	statsFlushTimeout = 300 * time.Millisecond
+	statsFlushRetries = 2
+	t.Cleanup(func() {
+		statsFlushTimeout = oldTimeout
+		statsFlushRetries = oldRetries
+	})
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.updateStats(4096, 0)
+
+	flaky := &failingClient{tkvClient: km.client, memClient: km.client, errs: 1000}
+	km.client = flaky
+
+	start := time.Now()
+	km.doFlushStats()
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("doFlushStats took %s with bounded retries, want < 2s", elapsed)
+	}
+	if got := flaky.calls.Load(); got == 0 || got > 4 {
+		t.Fatalf("flaky client saw %d txn calls, want limited retries", got)
+	}
+	if v := atomic.LoadInt64(&km.newSpace); v != 4096 {
+		t.Fatalf("newSpace = %d after failed flush, want 4096 preserved", v)
+	}
+}
+
+func TestStatsFlushTimeout(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	oldRetries := statsFlushRetries
+	statsFlushTimeout = 200 * time.Millisecond
+	statsFlushRetries = 10
+	t.Cleanup(func() {
+		statsFlushTimeout = oldTimeout
+		statsFlushRetries = oldRetries
+	})
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.updateStats(2048, 0)
+
+	slow := &failingClient{tkvClient: km.client, memClient: km.client, errs: 1, block: 10 * time.Second}
+	km.client = slow
+
+	start := time.Now()
+	km.doFlushStats()
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("doFlushStats took %s, want timeout near 200ms", elapsed)
+	}
+	if got := slow.calls.Load(); got != 1 {
+		t.Fatalf("slow client saw %d txn calls, want 1 before timeout", got)
+	}
+	if v := atomic.LoadInt64(&km.newSpace); v != 2048 {
+		t.Fatalf("newSpace = %d after timeout, want 2048 preserved", v)
+	}
+}
+
+type recordingEngine struct {
+	engine
+	calls *[]time.Time
+	mu    *sync.Mutex
+}
+
+func (r *recordingEngine) doFlushStats() {
+	r.mu.Lock()
+	*r.calls = append(*r.calls, time.Now())
+	r.mu.Unlock()
+}
+
+type failingClient struct {
+	tkvClient
+	memClient tkvClient
+	errs      int64
+	block     time.Duration
+	calls     atomic.Int64
+}
+
+func (f *failingClient) shouldRetry(err error) bool { return true }
+
+func (f *failingClient) txn(ctx context.Context, fn func(*kvTxn) error, retry int) error {
+	f.calls.Add(1)
+	if f.block > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(f.block):
+		}
+	}
+	if f.errs > 0 {
+		return errors.New("write conflict: injected")
+	}
+	return f.memClient.txn(ctx, fn, retry)
+}
+
+func (f *failingClient) close() error { return nil }

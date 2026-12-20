@@ -631,9 +631,22 @@ func (m *kvMeta) updateStats(space int64, inodes int64) {
 	atomic.AddInt64(&m.newInodes, inodes)
 }
 
+// Bound each counter flush so a stuck transaction cannot hold fsStatsLock for
+// the default 50 retries with quadratic backoff (~43s). The unflushed delta
+// stays in newSpace/newInodes and is retried by the next tick. A mount Pod
+// shutting down may flush again while the background flush runs, so the Pod
+// termination grace period must cover two bounded flushes.
+var (
+	statsFlushTimeout = 10 * time.Second // overridable in tests
+	statsFlushRetries = 10               // overridable in tests
+)
+
 func (m *kvMeta) doFlushStats() {
 	if space := atomic.LoadInt64(&m.newSpace); space != 0 {
-		if v, err := m.incrCounter(usedSpace, space); err == nil {
+		ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), statsFlushTimeout)
+		v, err := m.incrCounterCtx(ctx, usedSpace, space)
+		ctx.Cancel()
+		if err == nil {
 			atomic.AddInt64(&m.newSpace, -space)
 			atomic.StoreInt64(&m.usedSpace, v)
 		} else {
@@ -641,7 +654,10 @@ func (m *kvMeta) doFlushStats() {
 		}
 	}
 	if inodes := atomic.LoadInt64(&m.newInodes); inodes != 0 {
-		if v, err := m.incrCounter(totalInodes, inodes); err == nil {
+		ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), statsFlushTimeout)
+		v, err := m.incrCounterCtx(ctx, totalInodes, inodes)
+		ctx.Cancel()
+		if err == nil {
 			atomic.AddInt64(&m.newInodes, -inodes)
 			atomic.StoreInt64(&m.usedInodes, v)
 		} else {
@@ -1160,9 +1176,14 @@ func (m *kvMeta) getCounter(name string) (int64, error) {
 }
 
 func (m *kvMeta) incrCounter(name string, value int64) (int64, error) {
+	return m.incrCounterCtx(Background(), name, value)
+}
+
+func (m *kvMeta) incrCounterCtx(ctx Context, name string, value int64) (int64, error) {
 	var new int64
 	key := m.counterKey(name)
-	err := m.txn(Background().WithValue(txMethodKey{}, "incrCounter:"+name), func(tx *kvTxn) error {
+	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
+	err := m.txn(ctx, func(tx *kvTxn) error {
 		new = tx.incrBy(key, value)
 		m.genLog(tx, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
 		return nil
