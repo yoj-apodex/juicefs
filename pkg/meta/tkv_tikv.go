@@ -154,7 +154,7 @@ const tikvDefaultScanBatch = 10240
 
 func tikvScanBatchSize(limit int) int {
 	if limit == 1 {
-		// client-go bumps a scan batch <= 1 to the 10240 default.
+		// client-go bumps a scan batch <= 1 to its DefaultScanBatchSize (256).
 		return 2
 	}
 	if limit > 1 && limit < tikvDefaultScanBatch {
@@ -445,6 +445,9 @@ func configureTxnCommit(tx txnCommitSetter, ctx context.Context) {
 	if !isCounterTxn(ctx) {
 		tx.SetEnable1PC(true)
 		tx.SetEnableAsyncCommit(true)
+	} else {
+		tx.SetEnable1PC(false)
+		tx.SetEnableAsyncCommit(false)
 	}
 }
 

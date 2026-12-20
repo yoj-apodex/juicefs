@@ -1100,9 +1100,10 @@ func (fs *FileSystem) Flush() error {
 }
 
 func (fs *FileSystem) Close() error {
-	_ = fs.Flush()
-	buffer := fs.logBuffer
-	if buffer != nil {
+	// Flush pending log records, then let CloseSession do the stats flush and
+	// cleanup under one shared shutdown budget (avoiding a second full budget).
+	if buffer := fs.logBuffer; buffer != nil {
+		buffer <- ""
 		fs.logBuffer = nil
 		close(buffer)
 	}

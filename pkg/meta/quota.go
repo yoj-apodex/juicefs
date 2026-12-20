@@ -362,11 +362,14 @@ func (m *baseMeta) doFlushStatsCtx(ctx Context) {
 	select {
 	case <-done:
 	case <-ctx.Done():
-		logger.Warnf("Flush stats interrupted: %s", ctx.Err())
+		logger.Debugf("Flush stats interrupted: %s", ctx.Err())
 	}
 }
 
 func (m *baseMeta) lockStatsCtx(ctx Context) bool {
+	if ctx.Canceled() {
+		return false
+	}
 	select {
 	case m.fsStatsLock <- struct{}{}:
 		return true
@@ -718,6 +721,9 @@ func (m *baseMeta) doFlushQuotas() {
 }
 
 func (m *baseMeta) lockQuotasFlush(ctx Context) bool {
+	wait := time.Millisecond
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	for {
 		if ctx.Canceled() {
 			return false
@@ -729,12 +735,23 @@ func (m *baseMeta) lockQuotasFlush(ctx Context) bool {
 			}
 			return true
 		}
-		timer := time.NewTimer(time.Millisecond)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return false
 		case <-timer.C:
+		}
+		if wait < 10*time.Millisecond {
+			wait *= 2
+			if wait > 10*time.Millisecond {
+				wait = 10 * time.Millisecond
+			}
 		}
 	}
 }

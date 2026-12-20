@@ -245,6 +245,11 @@ All keys:
   XKDaaaa			 delegation token
   XLOGiiiiiiii       changelog
   XLOGsiiiiiiii      TiKV changelog
+  XFCssssssss        stats ack tombstone / reclaim marker
+  XFEttttttttssssssss stats tombstone expiry index
+  XFK...             stats ack cleanup cursor / cleanup lease
+  XFLssssssss...     recorded-session stats ack key
+  XFMssssssss...     local (record=false) session stats ack key
 */
 
 func (m *kvMeta) inodeKey(inode Ino) []byte {
@@ -860,12 +865,20 @@ func (m *kvMeta) deleteStatsAckEpoch(deadline time.Time, epoch uint64) error {
 var statsAckStaleGrace = 24 * time.Hour
 
 const (
-	statsAckCleanupBatch       = 12 // keep each txn under etcd's 128-op limit
+	statsAckCleanupBatch       = 12 // keep each etcd txn under its 128-op limit
+	statsAckCleanupBatchOther  = 64
 	statsAckCleanupVisitBudget = 512
 	statsAckExpiredVisitBudget = 4096
 	statsAckCleanupFetch       = 128
 	statsAckOrphanVisitBudget  = 128
 )
+
+func (m *kvMeta) statsAckCleanupBatchSize() int {
+	if m.client != nil && m.client.name() == "etcd" {
+		return statsAckCleanupBatch
+	}
+	return statsAckCleanupBatchOther
+}
 
 func cursorAfter(key []byte) []byte {
 	out := make([]byte, len(key))
@@ -1049,7 +1062,7 @@ func (m *kvMeta) beginCleanupStatsAck() {
 	m.cleanupTaskMu.Unlock()
 }
 
-func (m *kvMeta) finishCleanupStatsAck(leaseToken uint64) {
+func (m *kvMeta) finishCleanupStatsAck(ctx Context, leaseToken uint64) {
 	m.cleanupTaskMu.Lock()
 	if m.cleanupTasks > 0 {
 		// Abandoned tasks still running; keep busy (and the lease until its
@@ -1060,7 +1073,7 @@ func (m *kvMeta) finishCleanupStatsAck(leaseToken uint64) {
 	}
 	m.cleanupTaskMu.Unlock()
 	if leaseToken != 0 {
-		m.releaseCleanupLease(leaseToken)
+		m.releaseCleanupLeaseCtx(ctx, leaseToken)
 	}
 	m.statsAckCleanupBusy.Store(false)
 }
@@ -1101,8 +1114,12 @@ func (m *kvMeta) acquireCleanupLease(ctx Context, now time.Time) (uint64, bool, 
 }
 
 func (m *kvMeta) releaseCleanupLease(token uint64) {
+	m.releaseCleanupLeaseCtx(Background(), token)
+}
+
+func (m *kvMeta) releaseCleanupLeaseCtx(ctx Context, token uint64) {
 	key := m.statsCursorKey("cleanupLease")
-	_ = m.cleanupTxn(Background(), func(tx *kvTxn) error {
+	_ = m.cleanupTxn(ctx, func(tx *kvTxn) error {
 		cur := tx.get(key)
 		if len(cur) < 16 || binary.BigEndian.Uint64(cur[8:]) != token {
 			return nil
@@ -1129,11 +1146,11 @@ func (m *kvMeta) cleanupStatsAckCtx(ctx Context) error {
 	defer passCtx.Cancel()
 	leaseToken, acquired, err := m.acquireCleanupLease(passCtx, now)
 	if err != nil {
-		m.finishCleanupStatsAck(0)
+		m.finishCleanupStatsAck(passCtx, 0)
 		return err
 	}
 	if !acquired {
-		m.finishCleanupStatsAck(0)
+		m.finishCleanupStatsAck(passCtx, 0)
 		return nil
 	}
 	cutoff := now.Add(-statsAckStaleGrace).Unix()
@@ -1149,7 +1166,7 @@ func (m *kvMeta) cleanupStatsAckCtx(ctx Context) error {
 	} else {
 		cleanErr = m.cleanupStatsAckOrphans(passCtx, now.Unix())
 	}
-	m.finishCleanupStatsAck(leaseToken)
+	m.finishCleanupStatsAck(passCtx, leaseToken)
 	return cleanErr
 }
 
@@ -1184,8 +1201,9 @@ func (m *kvMeta) cleanupStatsAckTombstones(ctx Context, cutoff, now int64) error
 		spent += visited
 		if len(vals) > 0 {
 			keys := mapSortedKeys(vals)
-			for i := 0; i < len(keys); i += statsAckCleanupBatch {
-				j := i + statsAckCleanupBatch
+			batchSize := m.statsAckCleanupBatchSize()
+			for i := 0; i < len(keys); i += batchSize {
+				j := i + batchSize
 				if j > len(keys) {
 					j = len(keys)
 				}
@@ -1216,9 +1234,12 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 			key := []byte(k)
 			ts, sid, ok := parseStatsTombstoneExpiryKey(key)
 			if !ok {
-				// Malformed key inside the expiry range: remove it so it cannot
-				// consume scan budget forever.
-				tx.delete(key)
+				// Unknown key format inside the expiry range: preserve it for
+				// forward compatibility with newer clients.
+				continue
+			}
+			if m.isLocalStatsSid(sid) {
+				// Local (record=false) acks live in XFM, not this namespace.
 				continue
 			}
 			metas = append(metas, xfeMeta{
@@ -1258,13 +1279,18 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 				continue
 			}
 			rawTs, ok := parseTombstoneTime(tombVal)
-			if !ok || rawTs != mt.ts {
+			if !ok {
+				// Unknown tombstone format: leave it and its index untouched.
+				continue
+			}
+			if rawTs != mt.ts {
 				// Stale index entry from an overwritten tombstone.
 				tx.delete(mt.xfe)
 				continue
 			}
+			sessLive := len(sessVal) == 8 && m.parseInt64(sessVal) > time.Now().Unix()
 			if len(tombVal) == 8 {
-				if len(sessVal) > 0 {
+				if sessLive {
 					// The session is live again: keep its ack keys and drop
 					// the stale tombstone.
 					tx.delete(mt.tomb)
@@ -1283,12 +1309,18 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 				}
 				tx.delete(mt.ackSpace)
 				tx.delete(mt.ackInodes)
+				if mask == 0 {
+					// No ack tokens to remember; drop the tombstone entirely.
+					tx.delete(mt.tomb)
+					tx.delete(mt.xfe)
+					continue
+				}
 				// Retain the reclaimed tokens for another grace period so
 				// revival can distinguish applied vs unapplied pending.
 				tx.set(mt.tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
 				tx.delete(mt.xfe)
 				tx.set(m.statsTombstoneExpiryKey(now, mt.sid), []byte{1})
-			} else if len(sessVal) > 0 {
+			} else if sessLive {
 				// Expired reclaim marker for a live session: renew its grace
 				// period and keep the already-applied tokens.
 				if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tombVal); ok {
@@ -1318,7 +1350,8 @@ func (m *kvMeta) cleanupStatsAckLocal(ctx Context, cutoff, now int64) error {
 	cursor := loaded
 	defer func() {
 		if !bytes.Equal(loaded, cursor) {
-			m.saveStatsCursor(ctx, "XFM", cursor)
+			// Persist progress even when the pass context already expired.
+			m.saveStatsCursor(Background(), "XFM", cursor)
 		}
 	}()
 	spent := 0
@@ -1340,8 +1373,9 @@ func (m *kvMeta) cleanupStatsAckLocal(ctx Context, cutoff, now int64) error {
 		spent += visited
 		if len(vals) > 0 {
 			keys := mapSortedKeys(vals)
-			for i := 0; i < len(keys); i += statsAckCleanupBatch {
-				j := i + statsAckCleanupBatch
+			batchSize := m.statsAckCleanupBatchSize()
+			for i := 0; i < len(keys); i += batchSize {
+				j := i + batchSize
 				if j > len(keys) {
 					j = len(keys)
 				}
@@ -1395,7 +1429,7 @@ func (m *kvMeta) cleanupStatsAckOrphans(ctx Context, now int64) error {
 	cursor := loaded
 	defer func() {
 		if !bytes.Equal(loaded, cursor) {
-			m.saveStatsCursor(ctx, "XFL", cursor)
+			m.saveStatsCursor(Background(), "XFL", cursor)
 		}
 	}()
 	spent := 0
@@ -1420,8 +1454,9 @@ func (m *kvMeta) cleanupStatsAckOrphans(ctx Context, now int64) error {
 		spent += visited
 		if len(vals) > 0 {
 			keys := mapSortedKeys(vals)
-			for i := 0; i < len(keys); i += statsAckCleanupBatch {
-				j := i + statsAckCleanupBatch
+			batchSize := m.statsAckCleanupBatchSize()
+			for i := 0; i < len(keys); i += batchSize {
+				j := i + batchSize
 				if j > len(keys) {
 					j = len(keys)
 				}
@@ -1512,6 +1547,10 @@ func (m *kvMeta) flushStatsCounter(parent Context, deadline time.Time, name stri
 }
 
 func (m *kvMeta) flushStatsOnce(parent Context, deadline time.Time) (bool, error) {
+	if deadline.IsZero() {
+		// Share one timeout budget across both counters in a flush tick.
+		deadline = time.Now().Add(statsFlushTimeout)
+	}
 	okSpace, errSpace := m.flushStatsCounter(parent, deadline, usedSpace, &m.newSpace, &m.usedSpace, &m.statsSpacePending, &m.statsSpaceToken)
 	okInodes, errInodes := m.flushStatsCounter(parent, deadline, totalInodes, &m.newInodes, &m.usedInodes, &m.statsInodesPending, &m.statsInodesToken)
 	if errSpace != nil {
@@ -1529,7 +1568,11 @@ func (m *kvMeta) doFlushStats() {
 
 func (m *kvMeta) flushStatsCtx(ctx Context) {
 	if _, err := m.flushStatsOnce(ctx, time.Time{}); err != nil {
-		logger.Warnf("Update stats: %s", err)
+		if ctx.Canceled() {
+			logger.Debugf("Update stats interrupted: %s", err)
+		} else {
+			logger.Warnf("Update stats: %s", err)
+		}
 	}
 }
 
@@ -1537,18 +1580,40 @@ func (m *kvMeta) flushStatsCtx(ctx Context) {
 // It is used by FlushSession/CloseSession so shutdown cannot leave a confirmed
 // pending delta followed by newer increments unflushed.
 func (m *kvMeta) flushStatsUntil(deadline time.Time) error {
+	failures := 0
+	backoff := 5 * time.Millisecond
 	for {
 		if m.statsSpacePending == 0 && m.statsInodesPending == 0 &&
 			atomic.LoadInt64(&m.newSpace) == 0 && atomic.LoadInt64(&m.newInodes) == 0 {
 			return nil
 		}
-		if !time.Now().Before(deadline) {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return context.DeadlineExceeded
 		}
 		progress, err := m.flushStatsOnce(Background(), deadline)
 		if err != nil {
-			return err
+			failures++
+			if deadline.IsZero() || failures > statsFlushRetries {
+				return err
+			}
+			if !time.Now().Before(deadline) {
+				return context.DeadlineExceeded
+			}
+			// Retry transient flush failures while shutdown budget remains.
+			if rem := time.Until(deadline); rem < backoff {
+				return err
+			}
+			time.Sleep(backoff)
+			if backoff < 200*time.Millisecond {
+				backoff *= 2
+				if backoff > 200*time.Millisecond {
+					backoff = 200 * time.Millisecond
+				}
+			}
+			continue
 		}
+		failures = 0
+		backoff = 5 * time.Millisecond
 		if !progress {
 			return nil
 		}
@@ -1575,12 +1640,11 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 			now := statsNow().Unix()
 			tx.set(tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
 			tx.set(m.statsTombstoneExpiryKey(now, m.sid), []byte{1})
-		} else {
-			if ts, ok := parseTombstoneTime(tombRaw); ok {
-				tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
-			}
+		} else if ts, ok := parseTombstoneTime(tombRaw); ok {
+			tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
 			tx.delete(tomb)
-		}
+		} // else: absent or unknown future tombstone format, leave untouched
+
 		if changeLog {
 			m.genLog(tx, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, m.expireTime(), logEncode(sinfo))
 		}
@@ -1593,8 +1657,14 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 }
 
 func (m *kvMeta) doRefreshSession() error {
+	parent := Background()
+	if ctx := m.getSessCtx(); ctx != nil {
+		parent = ctx
+	}
 	var missing bool
-	err := m.txn(Background(), func(tx *kvTxn) error {
+	readCtx := WrapWithTimeout(parent, statsFlushTimeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
+	err := m.txn(readCtx, func(tx *kvTxn) error {
+		missing = false
 		if tx.get(m.sessionKey(m.sid)) == nil {
 			missing = true
 			return nil
@@ -1602,25 +1672,21 @@ func (m *kvMeta) doRefreshSession() error {
 		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
 		return nil
 	})
+	readCtx.Cancel()
 	if err != nil || !missing {
 		return err
 	}
 
 	logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
-	// Never block on fsStatsLock while reviving; if a flush is in progress,
-	// try again on the next heartbeat. Holding the lock across the bounded
-	// revival transaction keeps the ack/tombstone snapshot and pending
-	// resolution consistent without ever stalling shutdown.
-	if m.umounting.Load() || !m.tryLockStats() {
+	var spaceAck, inodesAck, tombRaw []byte
+	waitCtx := WrapWithTimeout(parent, statsFlushTimeout)
+	if m.umounting.Load() || !m.lockStatsCtx(waitCtx) {
+		waitCtx.Cancel()
 		return nil
 	}
+	waitCtx.Cancel()
 	defer m.unlockStats()
-	var spaceAck, inodesAck, tombRaw []byte
-	parent := Background()
-	if ctx := m.getSessCtx(); ctx != nil {
-		parent = ctx
-	}
-	ctx := WrapWithTimeout(parent, statsFlushTimeout)
+	ctx := WrapWithTimeout(parent, statsFlushTimeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
 	err = m.txn(ctx, func(tx *kvTxn) error {
 		tombRaw = tx.get(m.statsAckTombstoneKey(m.sid))
 		spaceAck = tx.get(m.statsAckKey(m.sid, usedSpace))
@@ -1672,22 +1738,53 @@ func resolveStatsPending(pending, token, counter *int64, ack, tombRaw []byte, is
 	*token = 0
 }
 
+func (m *kvMeta) getKeysRetry(keys ...[]byte) ([][]byte, error) {
+	ctx := WrapWithTimeout(Background(), statsFlushTimeout)
+	defer ctx.Cancel()
+	retries := statsFlushRetries
+	if retries < 1 {
+		retries = 1
+	}
+	var vals [][]byte
+	var err error
+	for i := 0; i < retries; i++ {
+		if ctx.Canceled() {
+			return nil, ctx.Err()
+		}
+		err = m.client.simpleTxn(ctx, func(tx *kvTxn) error {
+			vals = make([][]byte, len(keys))
+			for j, k := range keys {
+				vals[j] = tx.get(k)
+			}
+			return nil
+		}, i)
+		if err == nil {
+			return vals, nil
+		}
+		time.Sleep(time.Duration(i+1) * time.Millisecond)
+	}
+	return nil, err
+}
+
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	var fail bool
 	// Remember the session row as it was when cleanup started. If it is
 	// created or refreshed while cleanup scans locks/inodes, cleanup must not
 	// delete the newer session's row, locks or sustained inodes.
-	initialSess, err := m.get(m.sessionKey(sid))
+	vals, err := m.getKeysRetry(m.sessionKey(sid), m.sessionInfoKey(sid))
 	if err != nil {
 		return err
 	}
-	initialInfo, err := m.get(m.sessionInfoKey(sid))
-	if err != nil {
-		return err
+	initialSess, initialInfo := vals[0], vals[1]
+	if sid != m.sid && len(initialSess) == 8 && m.parseInt64(initialSess) > time.Now().Unix() {
+		// Refreshed or reused before cleanup started; the snapshot is no longer
+		// a stale session and must be left alone.
+		return nil
 	}
 	sessionChangedInTx := func(tx *kvTxn, touch bool) bool {
-		curSess := tx.get(m.sessionKey(sid))
-		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(tx.get(m.sessionInfoKey(sid)), initialInfo) {
+		vals := tx.gets(m.sessionKey(sid), m.sessionInfoKey(sid))
+		curSess, curInfo := vals[0], vals[1]
+		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo) {
 			return true
 		}
 		if touch {
@@ -1710,8 +1807,11 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 			ls := unmarshalFlock(v)
 			for o := range ls {
 				if o.sid == sid {
+					var changed bool
 					if err = m.txn(ctx, func(tx *kvTxn) error {
+						changed = false
 						if guardInTx(tx) {
+							changed = true
 							return nil
 						}
 						v := tx.get([]byte(k))
@@ -1726,6 +1826,8 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 					}); err != nil {
 						logger.Warnf("Delete flock with sid %d: %s", sid, err)
 						fail = true
+					} else if changed {
+						return nil
 					}
 				}
 			}
@@ -1740,8 +1842,11 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 			ls := unmarshalPlock(v)
 			for o := range ls {
 				if o.sid == sid {
+					var changed bool
 					if err = m.txn(ctx, func(tx *kvTxn) error {
+						changed = false
 						if guardInTx(tx) {
+							changed = true
 							return nil
 						}
 						v := tx.get([]byte(k))
@@ -1756,6 +1861,8 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 					}); err != nil {
 						logger.Warnf("Delete plock with sid %d: %s", sid, err)
 						fail = true
+					} else if changed {
+						return nil
 					}
 				}
 			}
@@ -1799,17 +1906,22 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		now := statsNow().Unix()
 		tomb := m.statsAckTombstoneKey(sid)
 		tombRaw := tx.get(tomb)
-		if ts, ok := parseTombstoneTime(tombRaw); ok {
-			tx.delete(m.statsTombstoneExpiryKey(ts, sid))
-		}
-		if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tombRaw); ok {
+		if _, mask, spaceToken, inodesToken, reclaim := parseStatsReclaim(tombRaw); reclaim {
+			if ts, ok := parseTombstoneTime(tombRaw); ok {
+				tx.delete(m.statsTombstoneExpiryKey(ts, sid))
+			}
 			// Preserve tokens already reclaimed from earlier ack keys so a
 			// pending retry cannot be applied a second time.
 			tx.set(tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
-		} else {
+			tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
+		} else if ts, ok := parseTombstoneTime(tombRaw); ok {
+			tx.delete(m.statsTombstoneExpiryKey(ts, sid))
 			tx.set(tomb, m.packInt64(now))
-		}
-		tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
+			tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
+		} else if len(tombRaw) == 0 {
+			tx.set(tomb, m.packInt64(now))
+			tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
+		} // else: unknown future tombstone format, leave untouched
 		if m.getFormat().ChangeLog {
 			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
 		}
@@ -2231,31 +2343,36 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 	ackKey := m.statsAckKey(sid, name)
 	ctx = ctx.WithValue(txMethodKey{}, "incrStatsCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
-		ack := tx.get(ackKey)
+		vals := tx.gets(ackKey, key)
+		ack, cur := vals[0], vals[1]
 		if parseStatsAckToken(ack) == token {
 			if m.isLocalStatsSid(sid) {
 				// Refresh the liveness timestamp (and clear a reclaimed flag)
 				// while the owning process is still retrying this token.
 				tx.set(ackKey, packLocalStatsAck(token, statsNow().Unix()))
 			}
-			new = parseCounter(tx.get(key))
+			new = parseCounter(cur)
 			return nil
 		}
 		// If the ack was already reclaimed after an ambiguous commit, its
 		// token is recorded in the reclaim marker; treat it as applied.
-		if len(ack) == 0 && m.sid > 0 {
-			if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tx.get(m.statsAckTombstoneKey(m.sid))); ok {
+		if len(ack) == 0 && sid > 0 {
+			if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tx.get(m.statsAckTombstoneKey(sid))); ok {
 				bit, reclaimedToken := 2, inodesToken
 				if name == usedSpace {
 					bit, reclaimedToken = 1, spaceToken
 				}
 				if mask&bit != 0 && reclaimedToken == token {
-					new = parseCounter(tx.get(key))
+					new = parseCounter(cur)
 					return nil
 				}
 			}
 		}
-		new = tx.incrBy(key, value)
+		new = parseCounter(cur)
+		if value != 0 {
+			new += value
+			tx.set(key, packCounter(new))
+		}
 		if m.isLocalStatsSid(sid) {
 			tx.set(ackKey, packLocalStatsAck(token, statsNow().Unix()))
 		} else {

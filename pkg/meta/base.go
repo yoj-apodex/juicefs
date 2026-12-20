@@ -792,6 +792,7 @@ func (m *baseMeta) currentSessionInfo() []byte {
 func (m *baseMeta) NewSession(record bool) error {
 	m.localStatsSession.Store(!record)
 	m.sessionEpoch.Add(1)
+	m.umounting.Store(false)
 	m.setSessCtx(Background())
 	ctx := m.getSessCtx()
 	go m.refresh(ctx)
@@ -1151,6 +1152,15 @@ func (m *baseMeta) CloseSession() error {
 		}
 	}
 	m.sessWG.WaitBefore(deadline, "wait for session workers")
+	// Workers may emit stats deltas while exiting; flush those too.
+	if rem := time.Until(deadline); rem > 0 {
+		if err := m.flushSessionBefore(deadline); err != nil {
+			logger.Warnf("flush session %d after workers: %s", m.sid, err)
+			if flushErr == nil {
+				flushErr = err
+			}
+		}
+	}
 	if !m.conf.ReadOnly && flushErr == nil {
 		if cleaner, ok := m.en.(interface {
 			deleteStatsAckEpoch(time.Time, uint64) error

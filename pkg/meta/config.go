@@ -83,6 +83,10 @@ func (c *Config) SelfCheck() {
 	if c.StatsFlushPeriod > time.Minute {
 		logger.Warnf("stats-flush-period %s is larger than 60s, the unflushed stats window grows", c.StatsFlushPeriod)
 	}
+	if c.StatsFlushPeriod > 24*time.Hour {
+		logger.Warnf("stats-flush-period %s is larger than 24h, clamp to 24h", c.StatsFlushPeriod)
+		c.StatsFlushPeriod = 24 * time.Hour
+	}
 }
 
 type Format struct {

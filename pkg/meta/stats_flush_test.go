@@ -82,6 +82,21 @@ func TestDefaultStatsFlushPeriodIsOneSecond(t *testing.T) {
 	}
 }
 
+func TestDefaultStatsFlushBounds(t *testing.T) {
+	if statsFlushShutdownBudget != 20*time.Second {
+		t.Fatalf("statsFlushShutdownBudget = %s, want 20s", statsFlushShutdownBudget)
+	}
+	if statsFlushShutdownBudget >= 30*time.Second {
+		t.Fatalf("statsFlushShutdownBudget = %s must stay below the 30s force-exit", statsFlushShutdownBudget)
+	}
+	if statsFlushTimeout != 10*time.Second || statsFlushRetries != 10 {
+		t.Fatalf("stats flush bound = %s/%d, want 10s/10", statsFlushTimeout, statsFlushRetries)
+	}
+	if statsAckCleanupPassTimeout != 8*time.Second || statsAckCleanupLeaseTTL != 10*time.Second {
+		t.Fatalf("cleanup bounds = %s/%s, want 8s/10s", statsAckCleanupPassTimeout, statsAckCleanupLeaseTTL)
+	}
+}
+
 func TestSelfCheckStatsFlushPeriod(t *testing.T) {
 	cases := []struct {
 		name string
@@ -95,6 +110,8 @@ func TestSelfCheckStatsFlushPeriod(t *testing.T) {
 		{"ten seconds", 10 * time.Second, 10 * time.Second},
 		{"max", 30 * time.Second, 30 * time.Second},
 		{"over one minute stays set", 2 * time.Minute, 2 * time.Minute},
+		{"over one day clamps", 25 * time.Hour, 24 * time.Hour},
+		{"overflow clamps", time.Duration(1 << 62), 24 * time.Hour},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -468,30 +485,30 @@ func TestStatsFlushAckKeysCleanedOnSessionClose(t *testing.T) {
 			conf := DefaultConf()
 			_, km := newStatsFlushTestMeta(t, conf)
 			km.sid = tc.sid
-			km.conf.ReadOnly = tc.readOnly
 			ackSid := km.statsAckSid()
 			if ackSid == 0 {
 				t.Fatal("statsAckSid must not be zero")
 			}
 			spaceAck := km.statsAckKey(ackSid, usedSpace)
 			inodesAck := km.statsAckKey(ackSid, totalInodes)
-			if !tc.readOnly {
-				if err := km.setValue(spaceAck, packCounter(1)); err != nil {
-					t.Fatalf("set space ack: %s", err)
-				}
-				if err := km.setValue(inodesAck, packCounter(2)); err != nil {
-					t.Fatalf("set inodes ack: %s", err)
-				}
+			if err := km.setValue(spaceAck, packCounter(1)); err != nil {
+				t.Fatalf("set space ack: %s", err)
 			}
+			if err := km.setValue(inodesAck, packCounter(2)); err != nil {
+				t.Fatalf("set inodes ack: %s", err)
+			}
+			km.conf.ReadOnly = tc.readOnly
 
 			if err := km.CloseSession(); err != nil {
 				t.Fatalf("close session: %s", err)
 			}
-			if tc.readOnly {
-				return
-			}
 			for _, key := range [][]byte{spaceAck, inodesAck} {
-				if v, err := km.get(key); err != nil || v != nil {
+				v, err := km.get(key)
+				if tc.readOnly {
+					if err != nil || v == nil {
+						t.Fatalf("read-only ack key %q after CloseSession = %v, err %v, want preserved", key, v, err)
+					}
+				} else if err != nil || v != nil {
 					t.Fatalf("ack key %q after CloseSession = %v, err %v, want deleted", key, v, err)
 				}
 			}
@@ -1146,6 +1163,9 @@ func TestStatsFlushRefreshAckTokenMismatchKeepsPending(t *testing.T) {
 }
 
 func TestStatsFlushRefreshSkipsWhenUmountingOrStatsBusy(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	statsFlushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { statsFlushTimeout = oldTimeout })
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
 	km.sid = 915
@@ -3522,6 +3542,14 @@ func (t *tikvWriteConflictTxn) get(key []byte) []byte {
 	return v
 }
 
+func (t *tikvWriteConflictTxn) gets(keys ...[]byte) [][]byte {
+	vals := make([][]byte, len(keys))
+	for i, k := range keys {
+		vals[i] = t.get(k)
+	}
+	return vals
+}
+
 func (t *tikvWriteConflictTxn) set(key, value []byte) {
 	t.wrote[string(key)] = true
 	t.memTxn.set(key, value)
@@ -4066,5 +4094,78 @@ func TestStatsFlushCloseQuotaFlushNotCanceled(t *testing.T) {
 	}
 	if applied != 10 || calls != 1 {
 		t.Fatalf("quota flush applied=%d calls=%d, want 10/1", applied, calls)
+	}
+}
+
+func TestStatsFlushZeroDeadlineDrainsPending(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.updateStats(4096, 2)
+	if err := km.flushStatsUntil(time.Time{}); err != nil {
+		t.Fatalf("flushStatsUntil(zero) = %v, want nil", err)
+	}
+	if km.statsSpacePending != 0 || km.statsInodesPending != 0 {
+		t.Fatalf("pending after zero-deadline flush = %d/%d, want 0/0", km.statsSpacePending, km.statsInodesPending)
+	}
+	sp, err := km.getCounter(usedSpace)
+	if err != nil || sp != 4096 {
+		t.Fatalf("usedSpace = %d err=%v, want 4096", sp, err)
+	}
+	in, err := km.getCounter(totalInodes)
+	if err != nil || in != 2 {
+		t.Fatalf("totalInodes = %d err=%v, want 2", in, err)
+	}
+}
+
+func TestStatsFlushTombstoneCleanupPreservesUnknownFormats(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	oldTs := time.Now().Add(-statsAckStaleGrace - time.Hour).Unix()
+	const sid = uint64(4242)
+	// Unknown tombstone value format with a valid expiry index entry.
+	tomb := km.statsAckTombstoneKey(sid)
+	xfe := km.statsTombstoneExpiryKey(oldTs, sid)
+	if err := km.setValue(tomb, []byte("future-v9"[:9])); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.setValue(xfe, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	// Unknown-length XFE key inside the expiry range.
+	unknownXFE := append(append([]byte{}, km.fmtKey("XFE", uint64(oldTs), uint64(sid+1))...), []byte("v2")...)
+	if err := km.setValue(unknownXFE, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("cleanupStatsAck: %v", err)
+	}
+	for _, key := range [][]byte{tomb, xfe, unknownXFE} {
+		if v, err := km.get(key); err != nil || v == nil {
+			t.Fatalf("unknown-format entry %x after cleanup = %v err=%v, want preserved", key, v, err)
+		}
+	}
+}
+
+func TestStatsFlushTombstoneCleanupSkipsLocalSidNamespace(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const localSid = uint64(777)
+	km.statsLocalSid = localSid
+	oldTs := time.Now().Add(-statsAckStaleGrace - time.Hour).Unix()
+	ack := km.statsAckKey(localSid, usedSpace)
+	if err := km.setValue(ack, packLocalStatsAck(77, time.Now().Unix())); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.setValue(km.statsAckTombstoneKey(localSid), km.packInt64(oldTs)); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.setValue(km.statsTombstoneExpiryKey(oldTs, localSid), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("cleanupStatsAck: %v", err)
+	}
+	if v, err := km.get(ack); err != nil || v == nil {
+		t.Fatalf("local XFM ack after tombstone cleanup = %v err=%v, want preserved", v, err)
 	}
 }
