@@ -874,7 +874,7 @@ func (m *baseMeta) startDeleteSliceTasks() {
 	}
 }
 
-func (m *baseMeta) stopDeleteSliceTasks() {
+func (m *baseMeta) stopDeleteSliceTasksBefore(deadline time.Time) {
 	m.dSliceMu.Lock()
 	if m.conf.MaxDeletes <= 0 || m.dslices == nil {
 		m.dSliceMu.Unlock()
@@ -883,7 +883,11 @@ func (m *baseMeta) stopDeleteSliceTasks() {
 	close(m.dslices)
 	m.dslices = nil
 	m.dSliceMu.Unlock()
-	m.dSliceWG.Wait()
+	waitGroupBefore(&m.dSliceWG, deadline, "wait for delete slice workers")
+}
+
+func (m *baseMeta) stopDeleteSliceTasks() {
+	m.stopDeleteSliceTasksBefore(time.Time{})
 }
 
 func (m *baseMeta) expireTime() int64 {
@@ -1083,7 +1087,7 @@ func (m *baseMeta) CloseSession() error {
 			}
 		}
 	}
-	m.stopDeleteSliceTasks()
+	m.stopDeleteSliceTasksBefore(deadline)
 	logger.Infof("close session %d: %v", m.sid, err)
 	return err
 }

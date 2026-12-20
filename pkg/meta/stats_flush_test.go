@@ -1655,6 +1655,61 @@ func TestStatsFlushCloseBoundedWhenBackgroundFlushStuck(t *testing.T) {
 	}
 }
 
+type idleCloseEngine struct{ engine }
+
+func (e *idleCloseEngine) doFlushStats()                                  {}
+func (e *idleCloseEngine) getCounter(string) (int64, error)               { return 0, nil }
+func (e *idleCloseEngine) doUpdateDirStat(Context, map[Ino]dirStat) error { return nil }
+func (e *idleCloseEngine) doFlushQuotas(Context, []*iQuota) error         { return nil }
+func (e *idleCloseEngine) doCleanStaleSession(uint64) error               { return nil }
+func (e *idleCloseEngine) doDeleteSlice(uint64, uint32) error             { return nil }
+
+func TestStatsFlushCloseBoundedWhenDeleteSliceWorkerStuck(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 150 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	b := newFakeFlushBase(&idleCloseEngine{})
+	b.msgCallbacks = &msgCallbacks{callbacks: make(map[uint32]MsgCallback)}
+	b.conf.MaxDeletes = 1
+	b.sessCtx = Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	b.OnMsg(DeleteSlice, func(args ...interface{}) error {
+		once.Do(func() { close(started) })
+		<-release
+		return nil
+	})
+	b.startDeleteSliceTasks()
+	t.Cleanup(func() {
+		close(release)
+		b.dSliceWG.Wait()
+	})
+	b.deleteSlice(1, 1)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("delete slice worker did not start")
+	}
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- b.CloseSession() }()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("CloseSession = %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("CloseSession took %s with 150ms budget", elapsed)
+		}
+	case <-time.After(700 * time.Millisecond):
+		t.Fatal("CloseSession blocked in dSliceWG.Wait past shutdown budget")
+	}
+}
+
 func TestStatsFlushCleanupAckBatch(t *testing.T) {
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
