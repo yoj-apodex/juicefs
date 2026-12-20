@@ -297,6 +297,20 @@ func (m *baseMeta) doFlushStats() {
 	m.fsStatsLock.Unlock()
 }
 
+// statsFlushShutdownBudget leaves headroom under the 30s force-exit in
+// cmd/mount_unix.go for the rest of CloseSession.
+var statsFlushShutdownBudget = 20 * time.Second
+
+func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
+	m.fsStatsLock.Lock()
+	defer m.fsStatsLock.Unlock()
+	if f, ok := m.en.(interface{ flushStatsUntil(time.Time) error }); ok {
+		return f.flushStatsUntil(deadline)
+	}
+	m.en.doFlushStats()
+	return nil
+}
+
 func (m *baseMeta) syncVolumeStat(ctx Context, used, inodes int64) error {
 	return m.en.doSyncVolumeStat(ctx, used, inodes)
 }

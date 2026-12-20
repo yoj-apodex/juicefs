@@ -682,87 +682,149 @@ func (m *kvMeta) statsAckSid() uint64 {
 	return m.statsLocalSid
 }
 
-func (m *kvMeta) deleteStatsAck() error {
+func (m *kvMeta) deleteStatsAck(deadline time.Time) error {
 	if m.conf.ReadOnly {
 		return nil
 	}
+	timeout := statsFlushTimeout
+	if !deadline.IsZero() {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return context.DeadlineExceeded
+		}
+		if rem < timeout {
+			timeout = rem
+		}
+	}
 	sid := m.statsAckSid()
-	return m.deleteKeys(m.statsAckKey(sid, usedSpace), m.statsAckKey(sid, totalInodes))
+	ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), timeout)
+	defer ctx.Cancel()
+	return m.txn(ctx, func(tx *kvTxn) error {
+		tx.delete(m.statsAckKey(sid, usedSpace))
+		tx.delete(m.statsAckKey(sid, totalInodes))
+		return nil
+	})
 }
 
 // statsAckStaleGrace is how long ack keys stay after stale-session cleanup
-// before cleanupStatsAck reclaims them. It must exceed the lifetime of an
-// in-flight pending flush retry.
+// before cleanupStatsAck reclaims them.
 var statsAckStaleGrace = 24 * time.Hour
+
+const statsAckCleanupBatch = 32
 
 func (m *kvMeta) cleanupStatsAck() error {
 	if m.conf.ReadOnly {
 		return nil
 	}
 	cutoff := time.Now().Add(-statsAckStaleGrace).Unix()
-	vals, err := m.scanValues(Background(), m.fmtKey("XFC"), -1, func(k, v []byte) bool {
-		return m.parseInt64(v) <= cutoff
-	})
-	if err != nil || len(vals) == 0 {
-		return err
-	}
-	return m.txn(Background(), func(tx *kvTxn) error {
-		for k := range vals {
-			key := []byte(k)
-			if len(key) != 11 { // "XFC" + 8-byte sid
-				continue
-			}
-			raw := tx.get(key)
-			if raw == nil || m.parseInt64(raw) > cutoff {
-				// The session revived and cleared its tombstone after the scan.
-				continue
-			}
-			sid := binary.BigEndian.Uint64(key[3:])
-			tx.delete(m.statsAckKey(sid, usedSpace))
-			tx.delete(m.statsAckKey(sid, totalInodes))
-			tx.delete(key)
+	for {
+		// Keep each transaction under etcd's 128-operation limit and re-check
+		// the tombstone inside the transaction in case the session revived.
+		vals, err := m.scanValues(Background(), m.fmtKey("XFC"), statsAckCleanupBatch, func(k, v []byte) bool {
+			return m.parseInt64(v) <= cutoff
+		})
+		if err != nil || len(vals) == 0 {
+			return err
 		}
-		return nil
-	})
+		deleted := 0
+		err = m.txn(Background(), func(tx *kvTxn) error {
+			for k := range vals {
+				key := []byte(k)
+				if len(key) != 11 { // "XFC" + 8-byte sid
+					continue
+				}
+				raw := tx.get(key)
+				if raw == nil || m.parseInt64(raw) > cutoff {
+					// The session revived and cleared its tombstone after the scan.
+					continue
+				}
+				sid := binary.BigEndian.Uint64(key[3:])
+				tx.delete(m.statsAckKey(sid, usedSpace))
+				tx.delete(m.statsAckKey(sid, totalInodes))
+				tx.delete(key)
+				deleted++
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if deleted == 0 {
+			return nil
+		}
+	}
+}
+
+func (m *kvMeta) flushStatsCounter(deadline time.Time, name string, newCounter, cached, pending, token *int64) (bool, error) {
+	if *pending == 0 {
+		if v := atomic.LoadInt64(newCounter); v != 0 {
+			*pending = v
+			*token = newStatsFlushToken()
+		}
+	}
+	delta := *pending
+	if delta == 0 {
+		return false, nil
+	}
+	timeout := statsFlushTimeout
+	if !deadline.IsZero() {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false, context.DeadlineExceeded
+		}
+		if rem < timeout {
+			timeout = rem
+		}
+	}
+	ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), timeout)
+	v, err := m.incrStatsCounter(ctx, name, delta, *token)
+	ctx.Cancel()
+	if err != nil {
+		return false, err
+	}
+	*pending = 0
+	*token = 0
+	atomic.AddInt64(newCounter, -delta)
+	atomic.StoreInt64(cached, v)
+	return true, nil
+}
+
+func (m *kvMeta) flushStatsOnce(deadline time.Time) (bool, error) {
+	okSpace, errSpace := m.flushStatsCounter(deadline, usedSpace, &m.newSpace, &m.usedSpace, &m.statsSpacePending, &m.statsSpaceToken)
+	okInodes, errInodes := m.flushStatsCounter(deadline, totalInodes, &m.newInodes, &m.usedInodes, &m.statsInodesPending, &m.statsInodesToken)
+	if errSpace != nil {
+		return okSpace || okInodes, errSpace
+	}
+	if errInodes != nil {
+		return okSpace || okInodes, errInodes
+	}
+	return okSpace || okInodes, nil
 }
 
 func (m *kvMeta) doFlushStats() {
-	if m.statsSpacePending == 0 {
-		if space := atomic.LoadInt64(&m.newSpace); space != 0 {
-			m.statsSpacePending = space
-			m.statsSpaceToken = newStatsFlushToken()
-		}
+	if _, err := m.flushStatsOnce(time.Time{}); err != nil {
+		logger.Warnf("Update stats: %s", err)
 	}
-	if space := m.statsSpacePending; space != 0 {
-		ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), statsFlushTimeout)
-		v, err := m.incrStatsCounter(ctx, usedSpace, space, m.statsSpaceToken)
-		ctx.Cancel()
-		if err == nil {
-			m.statsSpacePending = 0
-			m.statsSpaceToken = 0
-			atomic.AddInt64(&m.newSpace, -space)
-			atomic.StoreInt64(&m.usedSpace, v)
-		} else {
-			logger.Warnf("Update space stats: %s", err)
+}
+
+// flushStatsUntil drains pending and newly accumulated counters before deadline.
+// It is used by FlushSession/CloseSession so shutdown cannot leave a confirmed
+// pending delta followed by newer increments unflushed.
+func (m *kvMeta) flushStatsUntil(deadline time.Time) error {
+	for {
+		if m.statsSpacePending == 0 && m.statsInodesPending == 0 &&
+			atomic.LoadInt64(&m.newSpace) == 0 && atomic.LoadInt64(&m.newInodes) == 0 {
+			return nil
 		}
-	}
-	if m.statsInodesPending == 0 {
-		if inodes := atomic.LoadInt64(&m.newInodes); inodes != 0 {
-			m.statsInodesPending = inodes
-			m.statsInodesToken = newStatsFlushToken()
+		if !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
 		}
-	}
-	if inodes := m.statsInodesPending; inodes != 0 {
-		ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), statsFlushTimeout)
-		v, err := m.incrStatsCounter(ctx, totalInodes, inodes, m.statsInodesToken)
-		ctx.Cancel()
-		if err == nil {
-			m.statsInodesPending = 0
-			m.statsInodesToken = 0
-			atomic.AddInt64(&m.newInodes, -inodes)
-			atomic.StoreInt64(&m.usedInodes, v)
-		} else {
-			logger.Warnf("Update inodes stats: %s", err)
+		progress, err := m.flushStatsOnce(deadline)
+		if err != nil {
+			return err
+		}
+		if !progress {
+			return nil
 		}
 	}
 }
@@ -787,15 +849,38 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 }
 
 func (m *kvMeta) doRefreshSession() error {
-	return m.txn(Background(), func(tx *kvTxn) error {
-		buf := tx.get(m.sessionKey(m.sid))
-		if buf == nil {
-			logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
-			tx.set(m.sessionInfoKey(m.sid), m.currentSessionInfo())
-			tx.delete(m.statsAckTombstoneKey(m.sid))
+	var missing bool
+	err := m.txn(Background(), func(tx *kvTxn) error {
+		if tx.get(m.sessionKey(m.sid)) == nil {
+			missing = true
+			return nil
 		}
-		expire := m.expireTime()
-		tx.set(m.sessionKey(m.sid), m.packInt64(expire))
+		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
+		return nil
+	})
+	if err != nil || !missing {
+		return err
+	}
+
+	logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
+	// The session was stale-cleaned. Its pending token may already have
+	// applied, so do not retry it; drop that pending delta before reviving.
+	m.fsStatsLock.Lock()
+	defer m.fsStatsLock.Unlock()
+	if m.statsSpacePending != 0 {
+		atomic.AddInt64(&m.newSpace, -m.statsSpacePending)
+		m.statsSpacePending = 0
+		m.statsSpaceToken = 0
+	}
+	if m.statsInodesPending != 0 {
+		atomic.AddInt64(&m.newInodes, -m.statsInodesPending)
+		m.statsInodesPending = 0
+		m.statsInodesToken = 0
+	}
+	return m.txn(Background(), func(tx *kvTxn) error {
+		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
+		tx.set(m.sessionInfoKey(m.sid), m.currentSessionInfo())
+		tx.delete(m.statsAckTombstoneKey(m.sid))
 		return nil
 	})
 }
@@ -1307,6 +1392,9 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 	ackKey := m.statsAckKey(m.statsAckSid(), name)
 	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
+		if m.sid > 0 && tx.get(m.sessionKey(m.sid)) == nil {
+			return fmt.Errorf("session %d was cleaned up", m.sid)
+		}
 		if parseCounter(tx.get(ackKey)) == token {
 			new = parseCounter(tx.get(key))
 			return nil

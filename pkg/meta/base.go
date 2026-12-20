@@ -1005,21 +1005,29 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 }
 
 func (m *baseMeta) CloseSession() error {
-	m.FlushSession()
+	deadline := time.Now().Add(statsFlushShutdownBudget)
+	err := m.flushSessionBefore(deadline)
+	if err != nil {
+		logger.Warnf("flush session %d: %s", m.sid, err)
+	}
 	m.sesMu.Lock()
 	m.umounting = true
 	m.sesMu.Unlock()
-	var err error
 	if m.sid > 0 && !m.conf.ReadOnly {
-		err = m.en.doCleanStaleSession(m.sid)
+		if cleanErr := m.en.doCleanStaleSession(m.sid); cleanErr != nil {
+			logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
+			if err == nil {
+				err = cleanErr
+			}
+		}
 	}
 	if m.sessCtx != nil {
 		m.sessCtx.Cancel()
 	}
 	m.sessWG.Wait()
 	if !m.conf.ReadOnly {
-		if cleaner, ok := m.en.(interface{ deleteStatsAck() error }); ok {
-			if cleanErr := cleaner.deleteStatsAck(); cleanErr != nil {
+		if cleaner, ok := m.en.(interface{ deleteStatsAck(time.Time) error }); ok {
+			if cleanErr := cleaner.deleteStatsAck(deadline); cleanErr != nil {
 				logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
 				if err == nil {
 					err = cleanErr
@@ -1032,14 +1040,25 @@ func (m *baseMeta) CloseSession() error {
 	return err
 }
 
-func (m *baseMeta) FlushSession() {
+func (m *baseMeta) flushSession() error {
+	return m.flushSessionBefore(time.Now().Add(statsFlushShutdownBudget))
+}
+
+func (m *baseMeta) flushSessionBefore(deadline time.Time) error {
 	if m.conf.ReadOnly {
-		return
+		return nil
 	}
-	m.doFlushStats()
+	err := m.flushStatsBefore(deadline)
 	m.doFlushDirStat()
 	m.doFlushQuotas()
 	logger.Infof("flush session %d:", m.sid)
+	return err
+}
+
+func (m *baseMeta) FlushSession() {
+	if err := m.flushSession(); err != nil {
+		logger.Warnf("flush session %d: %s", m.sid, err)
+	}
 }
 
 func (m *baseMeta) Init(format *Format, force bool) error {
