@@ -1745,9 +1745,12 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 				return nil
 			}
 			inode := m.decodeInode(key[10:]) // "SS" + sid
-			if err = m.doDeleteSustainedInode(sid, inode); err != nil {
-				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, err)
+			sessChanged, derr := m.doDeleteSustainedInodeIf(sid, inode, changedInTx)
+			if derr != nil {
+				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, derr)
 				fail = true
+			} else if sessChanged {
+				return nil
 			}
 		}
 	} else {
@@ -3682,10 +3685,23 @@ func (m *kvMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, len
 }
 
 func (m *kvMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
+	_, err := m.doDeleteSustainedInodeIf(sid, inode, nil)
+	return err
+}
+
+// doDeleteSustainedInodeIf deletes a sustained inode unless guard reports
+// inside the deletion transaction that the owning session changed since
+// cleanup began.
+func (m *kvMeta) doDeleteSustainedInodeIf(sid uint64, inode Ino, guard func(*kvTxn) bool) (changed bool, err error) {
 	var attr Attr
 	var newSpace int64
-	err := m.txn(Background(), func(tx *kvTxn) error {
+	err = m.txn(Background(), func(tx *kvTxn) error {
 		newSpace = 0
+		changed = false
+		if guard != nil && guard(tx) {
+			changed = true
+			return nil
+		}
 		a := tx.get(m.inodeKey(inode))
 		if a == nil {
 			return nil
@@ -3698,12 +3714,12 @@ func (m *kvMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
 		m.genLog(tx, time.Now(), "DELSUSTAINED(%d,%d)", sid, inode)
 		return nil
 	}, inode)
-	if err == nil && newSpace < 0 {
+	if err == nil && !changed && newSpace < 0 {
 		m.updateStats(newSpace, -1)
 		m.tryDeleteFileData(inode, attr.Length, false)
 		m.updateUserGroupStat(Background(), attr.Uid, attr.Gid, newSpace, -1)
 	}
-	return err
+	return changed, err
 }
 
 func (m *kvMeta) doRead(ctx Context, inode Ino, indx uint32) ([]*slice, syscall.Errno) {

@@ -3430,3 +3430,72 @@ func TestStatsFlushStaleCleanupAbandonedDoesNotDeleteReusedState(t *testing.T) {
 		t.Fatalf("state after abandoned cleanup: %s", err)
 	}
 }
+
+type reviveOnSimpleClient struct {
+	tkvClient
+	km       *kvMeta
+	sid      uint64
+	mu       sync.Mutex
+	calls    int
+	revived  bool
+	reviveAt int
+}
+
+func (c *reviveOnSimpleClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	err := c.tkvClient.simpleTxn(ctx, f, retry)
+	c.mu.Lock()
+	c.calls++
+	n := c.calls
+	do := !c.revived && n == c.reviveAt
+	if do {
+		c.revived = true
+	}
+	c.mu.Unlock()
+	if do {
+		expire := time.Now().Add(time.Hour).Unix()
+		if werr := c.tkvClient.txn(context.Background(), func(tx *kvTxn) error {
+			tx.set(c.km.sessionKey(c.sid), c.km.packInt64(expire))
+			tx.set(c.km.sessionInfoKey(c.sid), []byte("{}"))
+			return nil
+		}, 0); werr != nil {
+			panic(werr)
+		}
+	}
+	return err
+}
+
+func TestStatsFlushStaleCleanupGuardsSustainedInodeInsideTxn(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(42)
+	const ino Ino = 4242
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("seed session: %s", err)
+	}
+	attr := &Attr{Typ: TypeFile, Mode: 0644, Length: 4096, Nlink: 1}
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.inodeKey(ino), km.marshal(attr))
+		tx.set(km.sustainedKey(sid, ino), []byte{1})
+		return nil
+	}); err != nil {
+		t.Fatalf("seed inode: %s", err)
+	}
+	client := &reviveOnSimpleClient{tkvClient: km.client, km: km, sid: sid, reviveAt: 4}
+	km.client = client
+	if err := km.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("doCleanStaleSession: %s", err)
+	}
+	if !client.revived {
+		t.Fatal("session revive hook did not fire")
+	}
+	if v, err := km.get(km.inodeKey(ino)); err != nil || len(v) == 0 {
+		t.Fatalf("inode of revived session was deleted: inode=%v err=%v", v, err)
+	}
+	if v, err := km.get(km.sustainedKey(sid, ino)); err != nil || len(v) == 0 {
+		t.Fatalf("sustained key of revived session was deleted: key=%v err=%v", v, err)
+	}
+	if v, err := km.get(km.statsAckTombstoneKey(sid)); err != nil || len(v) != 0 {
+		t.Fatalf("tombstone written for revived session: tomb=%v err=%v", v, err)
+	}
+}
