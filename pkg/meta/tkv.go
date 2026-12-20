@@ -1012,16 +1012,22 @@ func (m *kvMeta) saveStatsCursor(ctx Context, name string, cursor []byte) {
 
 // saveStatsCursorAfterPass saves progress without outliving the cleanup lease:
 // it uses only the remaining lease margin after the pass timeout.
-func (m *kvMeta) saveStatsCursorAfterPass(name string, cursor []byte) {
-	reserve := statsAckCleanupLeaseTTL - statsAckCleanupPassTimeout
+func cleanupLeaseTailTimeout() time.Duration {
+	// Leave a one-second margin for the lease expiry's Unix-second floor and
+	// split the remainder between cursor save and lease release.
+	reserve := statsAckCleanupLeaseTTL - statsAckCleanupPassTimeout - time.Second
 	if reserve <= 0 {
-		reserve = 20 * time.Millisecond
+		reserve = 60 * time.Millisecond
 	}
-	timeout := reserve / 2
+	timeout := reserve / 3
 	if timeout < 10*time.Millisecond {
 		timeout = 10 * time.Millisecond
 	}
-	ctx := WrapWithTimeout(Background(), timeout)
+	return timeout
+}
+
+func (m *kvMeta) saveStatsCursorAfterPass(name string, cursor []byte) {
+	ctx := WrapWithTimeout(Background(), cleanupLeaseTailTimeout())
 	defer ctx.Cancel()
 	m.saveStatsCursor(ctx, name, cursor)
 }
@@ -1139,15 +1145,7 @@ func (m *kvMeta) releaseCleanupLease(token uint64) {
 
 func (m *kvMeta) releaseCleanupLeaseCtx(ctx Context, token uint64) {
 	if ctx.Canceled() {
-		reserve := statsAckCleanupLeaseTTL - statsAckCleanupPassTimeout
-		if reserve <= 0 {
-			reserve = 20 * time.Millisecond
-		}
-		timeout := reserve / 2
-		if timeout < 10*time.Millisecond {
-			timeout = 10 * time.Millisecond
-		}
-		fresh := WrapWithTimeout(Background(), timeout)
+		fresh := WrapWithTimeout(Background(), cleanupLeaseTailTimeout())
 		defer fresh.Cancel()
 		ctx = fresh
 	}
@@ -1323,7 +1321,7 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 			}
 			// Unknown future session value formats are treated as live so
 			// cleanup does not delete their state.
-			sessLive := len(sessVal) > 0 && (len(sessVal) != 8 || m.parseInt64(sessVal) > time.Now().Unix())
+			sessLive := len(sessVal) > 0 && (len(sessVal) != 8 || m.parseInt64(sessVal) > now)
 			if len(tombVal) == 8 {
 				if sessLive {
 					// The session is live again: keep its ack keys and drop
@@ -1582,15 +1580,10 @@ func (m *kvMeta) flushStatsCounter(parent Context, deadline time.Time, name stri
 }
 
 func (m *kvMeta) flushStatsOnce(parent Context, deadline time.Time) (bool, error) {
-	overall := deadline
-	if overall.IsZero() {
-		overall = time.Now().Add(statsFlushTimeout)
-	}
-	// Give each counter a fair share so a slow usedSpace flush cannot starve
-	// totalInodes within the same tick.
-	mid := time.Now().Add(time.Until(overall) / 2)
-	okSpace, errSpace := m.flushStatsCounter(parent, mid, usedSpace, &m.newSpace, &m.usedSpace, &m.statsSpacePending, &m.statsSpaceToken)
-	okInodes, errInodes := m.flushStatsCounter(parent, overall, totalInodes, &m.newInodes, &m.usedInodes, &m.statsInodesPending, &m.statsInodesToken)
+	// Each counter gets its own statsFlushTimeout when deadline is zero, so a
+	// slow usedSpace flush cannot starve totalInodes.
+	okSpace, errSpace := m.flushStatsCounter(parent, deadline, usedSpace, &m.newSpace, &m.usedSpace, &m.statsSpacePending, &m.statsSpaceToken)
+	okInodes, errInodes := m.flushStatsCounter(parent, deadline, totalInodes, &m.newInodes, &m.usedInodes, &m.statsInodesPending, &m.statsInodesToken)
 	if errSpace != nil {
 		return okSpace || okInodes, errSpace
 	}
@@ -1816,7 +1809,24 @@ func (m *kvMeta) getKeysRetry(keys ...[]byte) ([][]byte, error) {
 }
 
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
+	return m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil)
+}
+
+func (m *kvMeta) doCleanStaleSessionEpoch(sid uint64, epoch uint64) error {
+	return m.doCleanStaleSessionAbandon(sid, epoch, nil)
+}
+
+func (m *kvMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandoned *atomic.Bool) error {
 	var fail bool
+	epochOK := func() bool {
+		if m.sessionEpoch.Load() != epoch {
+			return false
+		}
+		return abandoned == nil || !abandoned.Load()
+	}
+	if !epochOK() {
+		return nil
+	}
 	// Remember the session row as it was when cleanup started. If it is
 	// created or refreshed while cleanup scans locks/inodes, cleanup must not
 	// delete the newer session's row, locks or sustained inodes.
@@ -1824,13 +1834,19 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	if err != nil {
 		return err
 	}
+	if !epochOK() {
+		return nil
+	}
 	initialSess, initialInfo := vals[0], vals[1]
-	if sid != m.sid && len(initialSess) == 8 && m.parseInt64(initialSess) > time.Now().Unix() {
-		// Refreshed or reused before cleanup started; the snapshot is no longer
-		// a stale session and must be left alone.
+	if sid != m.sid && len(initialSess) > 0 && (len(initialSess) != 8 || m.parseInt64(initialSess) > time.Now().Unix()) {
+		// Refreshed, reused or unknown-format before cleanup started; the
+		// snapshot is not a stale session and must be left alone.
 		return nil
 	}
 	sessionChangedInTx := func(tx *kvTxn, touch bool) bool {
+		if !epochOK() {
+			return true
+		}
 		vals := tx.gets(m.sessionKey(sid), m.sessionInfoKey(sid))
 		curSess, curInfo := vals[0], vals[1]
 		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo) {
@@ -1981,6 +1997,9 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 func (m *kvMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 	ctx := Background()
 	vals, err := m.scanValues(ctx, m.fmtKey("SE"), limit, func(k, v []byte) bool {
+		if len(v) != 8 {
+			return false
+		}
 		return m.parseInt64(v) < time.Now().Unix()
 	})
 	if err != nil {
@@ -1997,6 +2016,9 @@ func (m *kvMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 
 	// check clients with version before 1.0-beta3 as well
 	vals, err = m.scanValues(ctx, m.fmtKey("SH"), limit, func(k, v []byte) bool {
+		if len(v) != 8 {
+			return false
+		}
 		return m.parseInt64(v) < time.Now().Add(time.Minute*-5).Unix()
 	})
 	if err != nil {

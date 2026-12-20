@@ -1037,6 +1037,9 @@ func (m *baseMeta) refresh(ctx Context) {
 			}
 			m.unlockRevive()
 		}
+		if ctx.Canceled() {
+			return
+		}
 		m.reloadFormat()
 
 		if v, err := m.en.getCounter(usedSpace); err == nil {
@@ -1068,6 +1071,7 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 		logger.Warnf("scan stale sessions: %s", err)
 		return
 	}
+	epoch := m.sessionEpoch.Load()
 	for _, sid := range sids {
 		if ctx.Canceled() {
 			return
@@ -1077,7 +1081,15 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 			logger.Warnf("Get session info %d: %v", sid, err)
 			s = &Session{Sid: sid}
 		}
-		logger.Infof("clean up stale session %d %+v: %v", sid, s.SessionInfo, m.en.doCleanStaleSession(sid))
+		var cleanErr error
+		if ec, ok := m.en.(interface {
+			doCleanStaleSessionEpoch(uint64, uint64) error
+		}); ok {
+			cleanErr = ec.doCleanStaleSessionEpoch(sid, epoch)
+		} else {
+			cleanErr = m.en.doCleanStaleSession(sid)
+		}
+		logger.Infof("clean up stale session %d %+v: %v", sid, s.SessionInfo, cleanErr)
 	}
 	if ctx.Canceled() {
 		return
@@ -1118,14 +1130,24 @@ func (m *baseMeta) CloseSession() error {
 					m.unlockRevive()
 				}
 			}
+			cleanupEpoch := m.sessionEpoch.Load()
+			var abandoned atomic.Bool
 			done := make(chan error, 1)
 			go func() {
-				cleanErr := m.en.doCleanStaleSession(m.sid)
+				var cleanErr error
+				if ec, ok := m.en.(interface {
+					doCleanStaleSessionAbandon(uint64, uint64, *atomic.Bool) error
+				}); ok {
+					cleanErr = ec.doCleanStaleSessionAbandon(m.sid, cleanupEpoch, &abandoned)
+				} else {
+					cleanErr = m.en.doCleanStaleSession(m.sid)
+				}
 				release()
 				done <- cleanErr
 			}()
 			rem := time.Until(deadline)
 			if rem <= 0 {
+				abandoned.Store(true)
 				release()
 				logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
 			} else {
@@ -1138,6 +1160,7 @@ func (m *baseMeta) CloseSession() error {
 						err = cleanErr
 					}
 				case <-timer.C:
+					abandoned.Store(true)
 					release()
 					logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
 				}

@@ -4169,3 +4169,267 @@ func TestStatsFlushTombstoneCleanupSkipsLocalSidNamespace(t *testing.T) {
 		t.Fatalf("local XFM ack after tombstone cleanup = %v err=%v, want preserved", v, err)
 	}
 }
+
+type blockingSpaceClient struct {
+	tkvClient
+	block atomic.Bool
+}
+
+func (c *blockingSpaceClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	if c.block.Load() {
+		if name, _ := ctx.Value(txMethodKey{}).(string); strings.HasPrefix(name, "incrStatsCounter:usedSpace") {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	return c.tkvClient.txn(ctx, f, retry)
+}
+
+func TestStatsFlushSlowSpaceDoesNotStarveInodes(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	statsFlushTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { statsFlushTimeout = oldTimeout })
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.updateStats(4096, 2)
+	client := &blockingSpaceClient{tkvClient: km.client}
+	client.block.Store(true)
+	km.client = client
+	km.doFlushStats()
+
+	if km.statsInodesPending != 0 || atomic.LoadInt64(&km.newInodes) != 0 {
+		t.Fatalf("inodes pending/new = %d/%d, want 0/0 while usedSpace was slow", km.statsInodesPending, atomic.LoadInt64(&km.newInodes))
+	}
+	if in, err := km.getCounter(totalInodes); err != nil || in != 2 {
+		t.Fatalf("totalInodes = %d err=%v, want 2", in, err)
+	}
+	if km.statsSpacePending != 4096 {
+		t.Fatalf("space pending = %d, want 4096 retained for retry", km.statsSpacePending)
+	}
+}
+
+func TestStatsFlushUnknownTombstonePreservedOnAckDeleteAndRefresh(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(42)
+	km.sid = sid
+	km.localStatsSession.Store(false)
+	unknown := []byte("future-v9")
+	tomb := km.statsAckTombstoneKey(sid)
+	ts := time.Now().Add(time.Hour).Unix()
+	xfe := km.statsTombstoneExpiryKey(ts, sid)
+	if err := km.setValue(tomb, unknown); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.setValue(xfe, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	ackSpace := km.statsAckKey(sid, usedSpace)
+	ackInodes := km.statsAckKey(sid, totalInodes)
+	if err := km.setValue(ackSpace, packCounter(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.setValue(ackInodes, packCounter(2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.deleteStatsAckEpoch(time.Now().Add(time.Second), km.sessionEpoch.Load()); err != nil {
+		t.Fatalf("deleteStatsAckEpoch: %s", err)
+	}
+	for _, key := range [][]byte{tomb, xfe, ackSpace, ackInodes} {
+		if v, err := km.get(key); err != nil || v == nil {
+			t.Fatalf("unknown-format tombstone state key %x after ack delete = %v err=%v, want preserved", key, v, err)
+		}
+	}
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := km.get(tomb); err != nil || !bytes.Equal(v, unknown) {
+		t.Fatalf("unknown tombstone after doNewSession = %v err=%v, want %v", v, err, unknown)
+	}
+	if err := km.deleteKeys(km.sessionKey(sid)); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.doRefreshSession(); err != nil {
+		t.Fatalf("doRefreshSession: %s", err)
+	}
+	if v, err := km.get(km.sessionKey(sid)); err != nil || len(v) == 0 {
+		t.Fatalf("session not revived: %v err=%v", v, err)
+	}
+	if v, err := km.get(tomb); err != nil || !bytes.Equal(v, unknown) {
+		t.Fatalf("unknown tombstone after doRefreshSession = %v err=%v, want %v", v, err, unknown)
+	}
+}
+
+func TestStatsFlushUnknownSessionValueTreatedLive(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(43)
+	oldTs := time.Now().Add(-statsAckStaleGrace - time.Hour).Unix()
+	ackSpace := km.statsAckKey(sid, usedSpace)
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(sid), []byte("future-session-16"))
+		tx.set(km.statsAckKey(sid, usedSpace), packCounter(1))
+		tx.set(km.statsAckTombstoneKey(sid), km.packInt64(oldTs))
+		tx.set(km.statsTombstoneExpiryKey(oldTs, sid), []byte{1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("cleanupStatsAck: %s", err)
+	}
+	if v, err := km.get(ackSpace); err != nil || v == nil {
+		t.Fatalf("ack key under unknown-format live session = %v err=%v, want preserved", v, err)
+	}
+}
+
+type t115BlockFirstSimpleClient struct {
+	tkvClient
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *t115BlockFirstSimpleClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.once.Do(func() {
+		close(c.started)
+		<-c.release
+	})
+	return c.tkvClient.simpleTxn(ctx, f, retry)
+}
+
+func TestStatsFlushAbandonedCleanupSkipsReusedSession(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 100 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	conf := DefaultConf()
+	conf.NoBGJob = true
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(7)
+	km.sid = sid
+	km.localStatsSession.Store(false)
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatal(err)
+	}
+	base := km.client
+	client := &t115BlockFirstSimpleClient{tkvClient: base, started: make(chan struct{}), release: make(chan struct{})}
+	km.client = client
+	done := make(chan error, 1)
+	go func() { done <- km.CloseSession() }()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		close(client.release)
+		t.Fatal("cleanup did not start")
+	}
+	if err := <-done; err != nil {
+		close(client.release)
+		t.Fatalf("CloseSession: %v", err)
+	}
+	// Reuse the same sid on the reused Meta and create new session state.
+	if err := km.NewSession(true); err != nil {
+		close(client.release)
+		t.Fatalf("new session: %v", err)
+	}
+	const ino Ino = 8888
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1}))
+		tx.set(km.sustainedKey(sid, ino), []byte{1})
+		return nil
+	}, 0); err != nil {
+		close(client.release)
+		t.Fatalf("seed reused state: %s", err)
+	}
+	close(client.release)
+	// Give the abandoned cleanup time to observe the new epoch and abort.
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		err := base.simpleTxn(Background(), func(tx *kvTxn) error {
+			if tx.get(km.sessionKey(sid)) == nil {
+				return errors.New("session deleted")
+			}
+			if tx.get(km.sustainedKey(sid, ino)) == nil {
+				return errors.New("sustained key deleted")
+			}
+			return nil
+		}, 0)
+		if err != nil {
+			t.Fatalf("abandoned cleanup modified reused session: %v", err)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	km.client = base
+	_ = km.CloseSession()
+}
+
+func TestStatsFlushAbandonedCleanupSkipsRemoteReusedSession(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 80 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	conf := DefaultConf()
+	conf.NoBGJob = true
+	b, km := newStatsFlushTestMeta(t, conf)
+	base := km.client
+	b.sid = 9
+	km.sid = 9
+	km.localStatsSession.Store(false)
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatal(err)
+	}
+	client := &t115BlockFirstSimpleClient{tkvClient: base, started: make(chan struct{}), release: make(chan struct{})}
+	km.client = client
+	done := make(chan error, 1)
+	go func() { done <- b.CloseSession() }()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		close(client.release)
+		t.Fatal("cleanup did not start")
+	}
+	// Another mount reuses the same sid while the timeout self-clean is blocked.
+	const ino Ino = 9999
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(9), km.packInt64(time.Now().Add(time.Hour).Unix()))
+		tx.set(km.sessionInfoKey(9), []byte("{}"))
+		tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1}))
+		tx.set(km.sustainedKey(9, ino), []byte{1})
+		return nil
+	}, 0); err != nil {
+		close(client.release)
+		t.Fatalf("reuse session: %s", err)
+	}
+	if err := <-done; err != nil {
+		close(client.release)
+		t.Fatalf("CloseSession: %v", err)
+	}
+	close(client.release)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		if v, err := t115TxGet(t, base, km.sessionKey(9)); err != nil || len(v) == 0 {
+			t.Fatalf("reused session row deleted: %v err=%v", v, err)
+		}
+		if v, err := t115TxGet(t, base, km.sustainedKey(9, ino)); err != nil || len(v) == 0 {
+			t.Fatalf("reused sustained key deleted: %v err=%v", v, err)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func t115TxGet(t *testing.T, c tkvClient, key []byte) ([]byte, error) {
+	t.Helper()
+	var v []byte
+	err := c.simpleTxn(Background(), func(tx *kvTxn) error {
+		v = tx.get(key)
+		return nil
+	}, 0)
+	return v, err
+}

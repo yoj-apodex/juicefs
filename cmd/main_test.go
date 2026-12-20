@@ -161,11 +161,23 @@ func TestParseStatsFlushPeriodOverflow(t *testing.T) {
 		in   string
 		want time.Duration
 	}{
-		{"25h", 25 * time.Hour},
+		{"25h", 24 * time.Hour},
 		{"100000000000h", 24 * time.Hour},
+		{"180000d", 24 * time.Hour},
+		{"213504d", 24 * time.Hour},
+		{"1000000d", 24 * time.Hour},
+		{"1e6d", 24 * time.Hour},
 		{"1e18", 24 * time.Hour},
+		{"1e10", 24 * time.Hour},
+		{"10000000000", 24 * time.Hour},
+		{"9223372037", 24 * time.Hour},
 		{"999999999999999999999", 24 * time.Hour},
+		{"1e3s", 1000 * time.Second},
+		{"1e5ms", 100 * time.Second},
+		{" 5s ", 5 * time.Second},
 		{"2m", 2 * time.Minute},
+		{"2h30m", 150 * time.Minute},
+		{"1d2h", 24 * time.Hour},
 		{"abc", 0},
 		{"0", 0},
 	}

@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
@@ -49,43 +50,90 @@ import (
 )
 
 func parseStatsFlushPeriod(s string) time.Duration {
-	d := utils.Duration(s)
-	if d != 0 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	clamp := func(sec float64) time.Duration {
+		if math.IsNaN(sec) || math.IsInf(sec, 1) || sec >= (24*time.Hour).Seconds() {
+			return 24 * time.Hour
+		}
+		if sec <= 0 {
+			return 0
+		}
+		d := time.Duration(sec * float64(time.Second))
+		if d <= 0 {
+			return 0
+		}
 		return d
 	}
-	s = strings.TrimSpace(s)
-	if s == "" || s == "0" || s == "0s" {
-		return 0
-	}
+	// Parse a leading number (including scientific notation) with an optional
+	// unit suffix; this handles bare seconds and prevents overflow wrapping.
 	i := 0
-	for i < len(s) && (s[i] == '+' || s[i] == '-' || s[i] == '.' || (s[i] >= '0' && s[i] <= '9') || s[i] == 'e' || s[i] == 'E') {
+	if s[0] == '+' || s[0] == '-' {
 		i++
 	}
-	num, unit := s[:i], s[i:]
-	v, err := strconv.ParseFloat(num, 64)
-	if err != nil {
-		return 0
+	digits := 0
+	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+		if s[i] >= '0' && s[i] <= '9' {
+			digits++
+		}
+		i++
 	}
-	seconds := v
-	switch unit {
-	case "", "s":
-	case "ms":
-		seconds = v / 1e3
-	case "us", "µs", "μs":
-		seconds = v / 1e6
-	case "ns":
-		seconds = v / 1e9
-	case "m":
-		seconds = v * 60
-	case "h":
-		seconds = v * 3600
-	case "d":
-		seconds = v * 86400
-	default:
-		return 0
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		k := j
+		for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+			k++
+		}
+		if k > j {
+			i = k
+		}
 	}
-	if seconds > (24 * time.Hour).Seconds() {
-		return 24 * time.Hour
+	if digits > 0 {
+		v, err := strconv.ParseFloat(s[:i], 64)
+		if err == nil {
+			rest := strings.TrimSpace(s[i:])
+			switch rest {
+			case "":
+				return clamp(v)
+			case "ns":
+				return clamp(v / 1e9)
+			case "us", "µs", "μs":
+				return clamp(v / 1e6)
+			case "ms":
+				return clamp(v / 1e3)
+			case "s":
+				return clamp(v)
+			case "m":
+				return clamp(v * 60)
+			case "h":
+				return clamp(v * 3600)
+			case "d":
+				return clamp(v * 86400)
+			}
+			if strings.HasPrefix(rest, "d") {
+				tail := rest[1:]
+				if tail == "" {
+					return clamp(v * 86400)
+				}
+				if d, derr := time.ParseDuration(tail); derr == nil {
+					return clamp(v*86400 + d.Seconds())
+				}
+			}
+		}
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d <= 0 {
+			return 0
+		}
+		if d > 24*time.Hour {
+			return 24 * time.Hour
+		}
+		return d
 	}
 	return 0
 }
