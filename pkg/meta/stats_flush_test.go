@@ -3431,7 +3431,7 @@ func TestStatsFlushStaleCleanupAbandonedDoesNotDeleteReusedState(t *testing.T) {
 	}
 }
 
-type reviveOnSimpleClient struct {
+type reviveOnTxnClient struct {
 	tkvClient
 	km       *kvMeta
 	sid      uint64
@@ -3441,8 +3441,7 @@ type reviveOnSimpleClient struct {
 	reviveAt int
 }
 
-func (c *reviveOnSimpleClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
-	err := c.tkvClient.simpleTxn(ctx, f, retry)
+func (c *reviveOnTxnClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
 	c.mu.Lock()
 	c.calls++
 	n := c.calls
@@ -3461,7 +3460,7 @@ func (c *reviveOnSimpleClient) simpleTxn(ctx context.Context, f func(*kvTxn) err
 			panic(werr)
 		}
 	}
-	return err
+	return c.tkvClient.txn(ctx, f, retry)
 }
 
 func TestStatsFlushStaleCleanupGuardsSustainedInodeInsideTxn(t *testing.T) {
@@ -3481,7 +3480,7 @@ func TestStatsFlushStaleCleanupGuardsSustainedInodeInsideTxn(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed inode: %s", err)
 	}
-	client := &reviveOnSimpleClient{tkvClient: km.client, km: km, sid: sid, reviveAt: 4}
+	client := &reviveOnTxnClient{tkvClient: km.client, km: km, sid: sid, reviveAt: 4}
 	km.client = client
 	if err := km.doCleanStaleSession(sid); err != nil {
 		t.Fatalf("doCleanStaleSession: %s", err)
@@ -3753,5 +3752,55 @@ func TestStatsFlushNewSessionPreservesReclaimMarker(t *testing.T) {
 	}
 	if got := parseCounter(v); got != 105 {
 		t.Fatalf("reclaimed token was applied twice after doNewSession dropped marker: got %d want 105", got)
+	}
+}
+
+type countingSimpleClient struct {
+	tkvClient
+	simple atomic.Int32
+}
+
+func (c *countingSimpleClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.simple.Add(1)
+	return c.tkvClient.simpleTxn(ctx, f, retry)
+}
+
+func TestStatsFlushStaleCleanupSustainedReadsBounded(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(21)
+	const n = 20
+	oldExpire := time.Now().Add(-time.Hour).Unix()
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(sid), km.packInt64(oldExpire))
+		tx.set(km.sessionInfoKey(sid), []byte("info"))
+		for i := 0; i < n; i++ {
+			ino := Ino(7000 + i)
+			tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 4096, Nlink: 1}))
+			tx.set(km.sustainedKey(sid, ino), []byte{1})
+		}
+		return nil
+	}, 0); err != nil {
+		t.Fatalf("seed: %s", err)
+	}
+	base := km.client
+	client := &countingSimpleClient{tkvClient: base}
+	km.client = client
+	if err := km.doCleanStaleSession(sid); err != nil {
+		km.client = base
+		t.Fatalf("doCleanStaleSession: %s", err)
+	}
+	km.client = base
+	if got := client.simple.Load(); got > 2 {
+		t.Fatalf("stale cleanup simpleTxn reads = %d for %d sustained inodes, want <=2", got, n)
+	}
+	for i := 0; i < n; i++ {
+		ino := Ino(7000 + i)
+		if v, err := km.get(km.inodeKey(ino)); err != nil || len(v) != 0 {
+			t.Fatalf("inode %d not deleted: v=%v err=%v", ino, v, err)
+		}
+		if v, err := km.get(km.sustainedKey(sid, ino)); err != nil || len(v) != 0 {
+			t.Fatalf("sustained key %d not deleted: v=%v err=%v", ino, v, err)
+		}
 	}
 }

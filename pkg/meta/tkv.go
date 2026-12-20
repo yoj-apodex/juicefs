@@ -1683,17 +1683,6 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		return false
 	}
 	guardInTx := func(tx *kvTxn) bool { return sessionChangedInTx(tx, true) }
-	sessionChanged := func() (bool, error) {
-		curSess, err := m.get(m.sessionKey(sid))
-		if err != nil {
-			return false, err
-		}
-		curInfo, err := m.get(m.sessionInfoKey(sid))
-		if err != nil {
-			return false, err
-		}
-		return !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo), nil
-	}
 	// release locks
 	ctx := Background()
 	if flocks, err := m.scanValues(ctx, m.fmtKey("F"), -1, nil); err == nil {
@@ -1758,11 +1747,6 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 
 	if keys, err := m.scanKeys(ctx, m.fmtKey("SS", sid)); err == nil {
 		for _, key := range keys {
-			if changed, cerr := sessionChanged(); cerr != nil {
-				return cerr
-			} else if changed {
-				return nil
-			}
 			inode := m.decodeInode(key[10:]) // "SS" + sid
 			sessChanged, derr := m.doDeleteSustainedInodeIf(sid, inode, guardInTx)
 			if derr != nil {
