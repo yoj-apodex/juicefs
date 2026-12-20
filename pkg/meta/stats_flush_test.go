@@ -163,13 +163,16 @@ func TestStatsFlushWaitIsCancelable(t *testing.T) {
 	}
 }
 
-func TestStatsFlushDefaultPeriodDoesNotWaitForPhase(t *testing.T) {
+func TestStatsFlushDefaultPeriodUsesPhase(t *testing.T) {
 	conf := DefaultConf()
 	conf.StatsFlushPeriod = time.Second
 	base, km := newStatsFlushTestMeta(t, conf)
 
+	var called atomic.Int32
+	const phase = 250 * time.Millisecond
 	overrideStatsFlushDelay(t, func(time.Duration) time.Duration {
-		panic("statsFlushDelay must not be called for the default 1s period")
+		called.Add(1)
+		return phase
 	})
 
 	var mu sync.Mutex
@@ -189,18 +192,37 @@ func TestStatsFlushDefaultPeriodDoesNotWaitForPhase(t *testing.T) {
 		if n >= 1 || time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	ctx.Cancel()
 	base.sessWG.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(times) == 0 {
-		t.Fatalf("no flush with default 1s period")
+	if called.Load() == 0 {
+		t.Fatal("statsFlushDelay was not called for the default 1s period")
 	}
-	if d := times[0].Sub(start); d < 900*time.Millisecond || d > 1500*time.Millisecond {
-		t.Fatalf("first flush at %s, want about 1s", d)
+	if len(times) == 0 {
+		t.Fatal("no flush with default 1s period")
+	}
+	if d := times[0].Sub(start); d < 150*time.Millisecond || d > 900*time.Millisecond {
+		t.Fatalf("first flush at %s, want phase near %s", d, phase)
+	}
+}
+
+func TestStatsFlushDefaultDelayRange(t *testing.T) {
+	for _, period := range []time.Duration{time.Second, 2 * time.Second} {
+		seen := make(map[time.Duration]bool)
+		for i := 0; i < 20; i++ {
+			d := statsFlushDelay(period)
+			if d < 0 || d >= period {
+				t.Fatalf("statsFlushDelay(%s) = %s, want [0, %s)", period, d, period)
+			}
+			seen[d] = true
+		}
+		if len(seen) < 2 {
+			t.Fatalf("statsFlushDelay(%s) returned a constant delay", period)
+		}
 	}
 }
 
@@ -496,15 +518,12 @@ func TestStatsFlushStaleAckReclaimedAfterGrace(t *testing.T) {
 		t.Fatalf("ack key after grace cleanup = %v, err %v, want deleted", v, err)
 	}
 	raw, err := km.get(tomb)
-	if err != nil || len(raw) != 8 {
-		t.Fatalf("tombstone after reclaim = %v, err %v, want reclaim marker", raw, err)
+	if err != nil {
+		t.Fatalf("get reclaim marker: %s", err)
 	}
-	val := km.parseInt64(raw)
-	if val >= 0 {
-		t.Fatalf("tombstone value %d, want negative reclaim marker", val)
-	}
-	if _, mask := parseStatsReclaim(val); mask != 1 {
-		t.Fatalf("reclaim mask = %d, want 1 (usedSpace ack existed)", mask)
+	_, mask, spaceToken, _, ok := parseStatsReclaim(raw)
+	if !ok || mask != 1 || spaceToken != 1 {
+		t.Fatalf("tombstone after reclaim = %v (ok=%v mask=%d spaceToken=%d), want mask 1 and token 1", raw, ok, mask, spaceToken)
 	}
 	// The reclaim marker itself is removed after another grace period.
 	oldNow := statsNow
@@ -620,6 +639,366 @@ func TestStatsFlushAckReclaimedDoesNotDoubleCount(t *testing.T) {
 	}
 }
 
+func TestStatsFlushReclaimMarkerTokenMismatchKeepsPending(t *testing.T) {
+	oldRetries := statsFlushRetries
+	statsFlushRetries = 1
+	t.Cleanup(func() { statsFlushRetries = oldRetries })
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 910
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	km.doFlushStats() // applied, leaves ack with token T1
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after first flush = %d, err %v", v, err)
+	}
+	mem := km.client
+	km.client = &failingClient{tkvClient: mem, memClient: mem, errs: 1000}
+	km.updateStats(2048, 0)
+	km.doFlushStats() // never applied: pending 2048 with token T2
+	km.client = mem
+	if km.statsSpacePending != 2048 || atomic.LoadInt64(&km.newSpace) != 2048 {
+		t.Fatalf("setup pending=%d newSpace=%d", km.statsSpacePending, km.newSpace)
+	}
+	if err := km.doCleanStaleSession(km.sid); err != nil {
+		t.Fatalf("clean stale: %s", err)
+	}
+	oldNow := statsNow
+	statsNow = func() time.Time { return time.Now().Add(statsAckStaleGrace + time.Hour) }
+	t.Cleanup(func() { statsNow = oldNow })
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("cleanup: %s", err)
+	}
+	if err := km.doRefreshSession(); err != nil {
+		t.Fatalf("refresh: %s", err)
+	}
+	if km.statsSpacePending != 2048 || atomic.LoadInt64(&km.newSpace) != 2048 {
+		t.Fatalf("pending=%d newSpace=%d after revival, want unapplied token T2 kept",
+			km.statsSpacePending, atomic.LoadInt64(&km.newSpace))
+	}
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 6144 {
+		t.Fatalf("counter after retry = %d, err %v, want 6144", v, err)
+	}
+}
+
+type ambiguousTxnClient struct {
+	tkvClient
+	memClient tkvClient
+	n         atomic.Int64
+	failAt    atomic.Int64
+}
+
+func (a *ambiguousTxnClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	n := a.n.Add(1)
+	err := a.memClient.txn(ctx, f, retry)
+	if err == nil && n == a.failAt.Load() {
+		return errors.New("execution result undetermined")
+	}
+	return err
+}
+
+func TestStatsFlushAmbiguousReviveCommitStillResolvesPending(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 911
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	km.client = &uncertainClient{tkvClient: mem, memClient: mem}
+	km.doFlushStats() // applied, response lost
+	km.client = mem
+	if km.statsSpacePending != 4096 {
+		t.Fatalf("setup pending=%d", km.statsSpacePending)
+	}
+	if err := km.doCleanStaleSession(km.sid); err != nil {
+		t.Fatalf("clean stale: %s", err)
+	}
+	oldNow := statsNow
+	statsNow = func() time.Time { return time.Now().Add(statsAckStaleGrace + time.Hour) }
+	t.Cleanup(func() { statsNow = oldNow })
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("cleanup: %s", err)
+	}
+	amb := &ambiguousTxnClient{tkvClient: mem, memClient: mem}
+	amb.failAt.Store(2) // second txn (revival) commits then reports an error
+	km.client = amb
+	if err := km.doRefreshSession(); err == nil {
+		t.Fatal("doRefreshSession = nil, want ambiguous commit error")
+	}
+	if km.statsSpacePending != 0 || atomic.LoadInt64(&km.newSpace) != 0 {
+		t.Fatalf("pending=%d newSpace=%d after ambiguous revive, want resolved from marker",
+			km.statsSpacePending, atomic.LoadInt64(&km.newSpace))
+	}
+	km.client = mem
+	if err := km.doRefreshSession(); err != nil {
+		t.Fatalf("refresh after ambiguous commit: %s", err)
+	}
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after ambiguous revive = %d, err %v, want 4096 (no double count)", v, err)
+	}
+}
+
+func TestStatsFlushCloseWaitsForReviveThenCleans(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 912
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	km.lockRevive()
+	done := make(chan error, 1)
+	go func() { done <- km.CloseSession() }()
+	wait := time.Now().Add(2 * time.Second)
+	for {
+		if v, err := km.getCounter(usedSpace); err == nil && v == 4096 {
+			break
+		}
+		if time.Now().After(wait) {
+			km.unlockRevive()
+			t.Fatal("CloseSession did not flush pending stats while waiting for revive")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if v, err := km.get(km.sessionKey(km.sid)); err != nil || v == nil {
+		km.unlockRevive()
+		t.Fatalf("session key removed before revive lock released: %v, err %v", v, err)
+	}
+	km.unlockRevive()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CloseSession: %s", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseSession did not finish after revive lock released")
+	}
+	if v, err := km.get(km.sessionKey(km.sid)); err != nil || v != nil {
+		t.Fatalf("session key after CloseSession = %v, err %v, want deleted", v, err)
+	}
+}
+
+func TestStatsFlushCleanupCursorPersistsAcrossLeaders(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	// XFL keys sort by name then big-endian sid; put the orphan after the
+	// first pass window (128 keys).
+	for i := 0; i < 140; i++ {
+		sid := uint64(2000 + i)
+		if err := km.setValue(km.sessionKey(sid), km.packInt64(time.Now().Add(time.Hour).Unix())); err != nil {
+			t.Fatalf("set session %d: %s", sid, err)
+		}
+		if err := km.setValue(km.statsAckKey(sid, usedSpace), packCounter(1)); err != nil {
+			t.Fatalf("set ack %d: %s", sid, err)
+		}
+	}
+	const orphan = uint64(5000)
+	if err := km.setValue(km.statsAckKey(orphan, usedSpace), packCounter(1)); err != nil {
+		t.Fatalf("set orphan ack: %s", err)
+	}
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("first cleanup: %s", err)
+	}
+	if v, err := km.get(km.statsAckTombstoneKey(orphan)); err != nil || v != nil {
+		t.Fatalf("orphan tombstone after first pass = %v, err %v, want absent", v, err)
+	}
+	if v, err := km.get(km.statsCursorKey("XFL")); err != nil || len(v) == 0 {
+		t.Fatalf("persisted XFL cursor = %v, err %v, want present", v, err)
+	}
+
+	// A different mount (new kvMeta over the same backend) takes over cleanup.
+	km2 := &kvMeta{baseMeta: newBaseMeta("", conf), client: km.client, statsLocalSid: km.statsLocalSid}
+	km2.en = km2
+	if err := km2.cleanupStatsAck(); err != nil {
+		t.Fatalf("second cleanup: %s", err)
+	}
+	if v, err := km2.get(km2.statsAckTombstoneKey(orphan)); err != nil || v == nil {
+		t.Fatalf("orphan tombstone after second leader = %v, err %v, want created", v, err)
+	}
+}
+
+func TestStatsFlushCleanupCursorRetriesFailedBatch(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	old := time.Now().Add(-statsAckStaleGrace - time.Hour).Unix()
+	var sids []uint64
+	for i := 0; i < 3; i++ {
+		sid := uint64(300 + i)
+		sids = append(sids, sid)
+		if err := km.setValue(km.statsAckKey(sid, usedSpace), packCounter(1)); err != nil {
+			t.Fatalf("set ack: %s", err)
+		}
+		if err := km.setValue(km.statsAckTombstoneKey(sid), km.packInt64(old)); err != nil {
+			t.Fatalf("set tombstone: %s", err)
+		}
+	}
+	mem := km.client
+	fail := &failTxnClient{tkvClient: mem, memClient: mem}
+	fail.failAt.Store(2) // first scan ok, first write txn fails
+	km.client = fail
+	if err := km.cleanupStatsAck(); err == nil {
+		t.Fatal("cleanupStatsAck = nil, want injected write error")
+	}
+	km.client = mem
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("retry cleanup: %s", err)
+	}
+	for _, sid := range sids {
+		if v, err := km.get(km.statsAckKey(sid, usedSpace)); err != nil || v != nil {
+			t.Fatalf("ack %d after retry = %v, err %v, want deleted", sid, v, err)
+		}
+		raw, err := km.get(km.statsAckTombstoneKey(sid))
+		if _, mask, _, _, ok := parseStatsReclaim(raw); err != nil || !ok || mask&1 == 0 {
+			t.Fatalf("tombstone %d after retry = %v, err %v, want reclaim marker", sid, raw, err)
+		}
+	}
+}
+
+type blockingFlushEngine struct {
+	engine
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *blockingFlushEngine) doFlushStats() {
+	e.once.Do(func() { close(e.started) })
+	<-e.release
+}
+
+func newFakeFlushBase(eng engine) *baseMeta {
+	b := &baseMeta{
+		conf:        &Config{},
+		fsStatsLock: make(chan struct{}, 1),
+		reviveMu:    make(chan struct{}, 1),
+	}
+	b.setFormat(&Format{})
+	b.en = eng
+	return b
+}
+
+func TestStatsFlushFallbackDeadline(t *testing.T) {
+	eng := &blockingFlushEngine{started: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	start := time.Now()
+	err := b.flushStatsBefore(time.Now().Add(100 * time.Millisecond))
+	elapsed := time.Since(start)
+	close(eng.release)
+	if err == nil {
+		t.Fatal("flushStatsBefore = nil, want deadline error for blocking fallback engine")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("flushStatsBefore took %s, want bounded by 100ms deadline", elapsed)
+	}
+}
+
+func TestStatsFlushContextCancelBoundsBackgroundFallback(t *testing.T) {
+	eng := &blockingFlushEngine{started: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	ctx := NewContext(0, 0, []uint32{0})
+	done := make(chan struct{})
+	go func() {
+		b.doFlushStatsCtx(ctx)
+		close(done)
+	}()
+	select {
+	case <-eng.started:
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("fallback flush did not start")
+	}
+	ctx.Cancel()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		close(eng.release)
+		t.Fatal("doFlushStatsCtx did not return after cancel")
+	}
+	close(eng.release)
+	if !b.tryLockStats() {
+		t.Fatal("fsStatsLock still held after canceled fallback flush")
+	}
+	b.unlockStats()
+}
+
+func TestStatsFlushCloseSessionBudgetWithFallbackEngine(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 150 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+	eng := &blockingFlushEngine{started: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- b.CloseSession() }()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		close(eng.release)
+		if err != nil {
+			t.Fatalf("CloseSession = %v", err)
+		}
+		if elapsed > 600*time.Millisecond {
+			t.Fatalf("CloseSession took %s with 150ms budget", elapsed)
+		}
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("CloseSession blocked past budget for non-KV fallback engine")
+	}
+}
+
+func TestStatsFlushRecordedSessionIdempotentAfterAmbiguousCommit(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 42
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	client := &uncertainClient{tkvClient: mem, memClient: mem}
+	km.client = client
+	km.doFlushStats()
+	km.client = mem
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after ambiguous commit = %d, err %v, want 4096", v, err)
+	}
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after retry = %d, err %v, want 4096 (no double count)", v, err)
+	}
+	if km.statsSpacePending != 0 || km.statsSpaceToken != 0 || atomic.LoadInt64(&km.newSpace) != 0 {
+		t.Fatalf("pending=%d token=%d newSpace=%d after retry, want cleared",
+			km.statsSpacePending, km.statsSpaceToken, km.newSpace)
+	}
+}
+
+func TestStatsFlushCleanStaleSessionsReclaimsAck(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(931)
+	if err := km.setValue(km.statsAckKey(sid, usedSpace), packCounter(1)); err != nil {
+		t.Fatalf("set ack: %s", err)
+	}
+	if err := km.setValue(km.statsAckTombstoneKey(sid), km.packInt64(time.Now().Add(-statsAckStaleGrace-time.Hour).Unix())); err != nil {
+		t.Fatalf("set tombstone: %s", err)
+	}
+	km.CleanStaleSessions(Background())
+	if v, err := km.get(km.statsAckKey(sid, usedSpace)); err != nil || v != nil {
+		t.Fatalf("ack after CleanStaleSessions = %v, err %v, want deleted", v, err)
+	}
+	raw, err := km.get(km.statsAckTombstoneKey(sid))
+	if _, mask, _, _, ok := parseStatsReclaim(raw); err != nil || !ok || mask&1 == 0 {
+		t.Fatalf("tombstone after CleanStaleSessions = %v, err %v, want reclaim marker", raw, err)
+	}
+}
+
 func TestStatsFlushCleanupAckBatch(t *testing.T) {
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
@@ -642,7 +1021,7 @@ func TestStatsFlushCleanupAckBatch(t *testing.T) {
 			t.Fatalf("ack %d after batch cleanup = %v, err %v", sid, v, err)
 		}
 		raw, err := km.get(km.statsAckTombstoneKey(sid))
-		if err != nil || len(raw) != 8 || km.parseInt64(raw) >= 0 {
+		if _, mask, _, _, ok := parseStatsReclaim(raw); err != nil || !ok || mask&1 == 0 {
 			t.Fatalf("tombstone %d after batch cleanup = %v, err %v, want reclaim marker", sid, raw, err)
 		}
 	}
@@ -1152,8 +1531,8 @@ func TestStatsFlushCloseSelfLeavesTombstoneForAckGC(t *testing.T) {
 		}
 	}
 	raw, err := km.get(tomb)
-	if err != nil || len(raw) != 8 || km.parseInt64(raw) >= 0 {
-		t.Fatalf("self-close tombstone after reclaim = %v, err %v, want reclaim marker", raw, err)
+	if _, mask, _, _, ok := parseStatsReclaim(raw); err != nil || !ok || mask != 3 {
+		t.Fatalf("self-close tombstone after reclaim = %v, err %v, want reclaim marker with mask 3", raw, err)
 	}
 	oldNow := statsNow
 	statsNow = func() time.Time { return time.Now().Add(statsAckStaleGrace + time.Hour) }

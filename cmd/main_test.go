@@ -17,12 +17,44 @@
 package cmd
 
 import (
+	"flag"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/urfave/cli/v2"
 )
+
+func TestGetMetaConfStatsFlushPeriod(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want time.Duration
+	}{
+		{"default", nil, time.Second},
+		{"configured", []string{"--stats-flush-period=5s"}, 5 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &cli.App{Name: "juicefs", Flags: metaFlags()}
+			set := flag.NewFlagSet("test", flag.ContinueOnError)
+			for _, f := range metaFlags() {
+				if err := f.Apply(set); err != nil {
+					t.Fatalf("apply flag: %s", err)
+				}
+			}
+			if err := set.Parse(tc.args); err != nil {
+				t.Fatalf("parse args: %s", err)
+			}
+			ctx := cli.NewContext(app, set, nil)
+			conf := getMetaConf(ctx, "/mnt/test", false)
+			if conf.StatsFlushPeriod != tc.want {
+				t.Fatalf("StatsFlushPeriod = %s, want %s", conf.StatsFlushPeriod, tc.want)
+			}
+		})
+	}
+}
 
 func TestArgsOrder(t *testing.T) {
 	var app = &cli.App{

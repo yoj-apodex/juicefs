@@ -150,8 +150,17 @@ func (tx *tikvTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []by
 	tx.scanLimited(begin, end, keysOnly, 0, handler)
 }
 
+const tikvDefaultScanBatch = 10240
+
+func tikvScanBatchSize(limit int) int {
+	if limit > 0 && limit < tikvDefaultScanBatch {
+		return limit
+	}
+	return tikvDefaultScanBatch
+}
+
 func (tx *tikvTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
-	it := tx.iter(begin, end, keysOnly)
+	it := tx.iterWithBatch(begin, end, keysOnly, tikvScanBatchSize(limit))
 	defer it.Close()
 	var n int
 	for it.Valid() {
@@ -170,8 +179,12 @@ func (tx *tikvTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, hand
 }
 
 func (tx *tikvTxn) iter(begin, end []byte, keysOnly bool) kvIterator {
+	return tx.iterWithBatch(begin, end, keysOnly, tikvDefaultScanBatch)
+}
+
+func (tx *tikvTxn) iterWithBatch(begin, end []byte, keysOnly bool, batch int) kvIterator {
 	snap := tx.GetSnapshot()
-	snap.SetScanBatchSize(10240)
+	snap.SetScanBatchSize(batch)
 	snap.SetNotFillCache(true)
 	snap.SetKeyOnly(keysOnly)
 	it, err := tx.Iter(begin, end)
@@ -396,6 +409,12 @@ var (
 	tikvTxnBatchGet = func(tx *tikv.KVTxn, ctx context.Context, keys [][]byte) (map[string][]byte, error) {
 		return tx.BatchGet(ctx, keys)
 	}
+	tikvTxnIsReadOnly = func(tx *tikv.KVTxn) bool {
+		return tx.IsReadOnly()
+	}
+	tikvCommitTxn = func(tx *tikv.KVTxn, ctx context.Context) error {
+		return tx.Commit(ctx)
+	}
 )
 
 type txnCommitSetter interface {
@@ -451,9 +470,9 @@ func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 	if err = f(&kvTxn{&tikvTxn{tx, ctx}, retry}); err != nil {
 		return err
 	}
-	if !tx.IsReadOnly() {
+	if !tikvTxnIsReadOnly(tx) {
 		configureTxnCommit(tx, ctx)
-		err = tx.Commit(ctx)
+		err = tikvCommitTxn(tx, ctx)
 	}
 	return err
 }

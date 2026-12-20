@@ -292,6 +292,7 @@ type baseMeta struct {
 	msgCallbacks *msgCallbacks
 	reloadCb     []func(*Format)
 	umounting    atomic.Bool
+	reviveMu     chan struct{} // serialize session revival with CloseSession cleanup
 	aclCache     aclAPI.Cache
 
 	sessCtx Context
@@ -378,6 +379,7 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		dirStats:    make(map[Ino]dirStat),
 		dirParents:  make(map[Ino]Ino),
 		fsStatsLock: make(chan struct{}, 1),
+		reviveMu:    make(chan struct{}, 1),
 		dirQuotas:   make(map[uint64]*Quota),
 		userQuotas:  make(map[uint64]*Quota),
 		groupQuotas: make(map[uint64]*Quota),
@@ -933,6 +935,36 @@ func (m *baseMeta) reloadFormat() {
 	m.setFormat(format)
 }
 
+func (m *baseMeta) lockRevive() {
+	m.reviveMu <- struct{}{}
+}
+
+func (m *baseMeta) unlockRevive() {
+	<-m.reviveMu
+}
+
+func (m *baseMeta) lockReviveBefore(deadline time.Time) bool {
+	if m.reviveMu == nil {
+		return false
+	}
+	if deadline.IsZero() {
+		m.lockRevive()
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case m.reviveMu <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (m *baseMeta) refresh(ctx Context) {
 	for {
 		if ctx.Canceled() {
@@ -947,17 +979,15 @@ func (m *baseMeta) refresh(ctx Context) {
 			return
 		}
 		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
+			m.lockRevive()
+			if m.umounting.Load() {
+				m.unlockRevive()
+				return
+			}
 			if err := m.en.doRefreshSession(); err != nil {
 				logger.Errorf("Refresh session %d: %s", m.sid, err)
 			}
-			if m.umounting.Load() {
-				// A refresh may have revived the session while CloseSession was
-				// cleaning it up; remove the revived row before returning.
-				if err := m.en.doCleanStaleSession(m.sid); err != nil {
-					logger.Warnf("Clean session %d after refresh: %s", m.sid, err)
-				}
-				return
-			}
+			m.unlockRevive()
 		}
 		m.reloadFormat()
 
@@ -1020,12 +1050,16 @@ func (m *baseMeta) CloseSession() error {
 	if err := m.flushSessionBefore(deadline); err != nil {
 		logger.Warnf("flush session %d: %s", m.sid, err)
 	}
+	reviveLocked := m.lockReviveBefore(deadline)
 	var err error
 	if m.sid > 0 && !m.conf.ReadOnly {
 		if cleanErr := m.en.doCleanStaleSession(m.sid); cleanErr != nil {
 			logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
 			err = cleanErr
 		}
+	}
+	if reviveLocked {
+		m.unlockRevive()
 	}
 	m.sessWG.Wait()
 	if !m.conf.ReadOnly {

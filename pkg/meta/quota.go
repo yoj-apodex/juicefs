@@ -264,22 +264,22 @@ func (m *baseMeta) flushStats(ctx Context) {
 		period = time.Second
 	}
 
-	if period > time.Second {
-		// Spread the atomic counter updates of sessions started together.
-		// The wait must stay cancelable: CloseSession cancels ctx and waits on
-		// sessWG, a bare sleep would hold it for up to one whole period.
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(statsFlushDelay(period)):
-		}
-		// Flush once as soon as the phase is reached instead of after a full
-		// period, so the first flush lands in [0, P) rather than [P, 2P).
-		if ctx.Canceled() {
-			return
-		}
-		m.doFlushStatsCtx(ctx)
+	// Spread the atomic counter updates of sessions started together. The wait
+	// must stay cancelable: CloseSession cancels ctx and waits on sessWG, a
+	// bare sleep would hold it for up to one whole period.
+	timer := time.NewTimer(statsFlushDelay(period))
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
 	}
+	// Flush once as soon as the phase is reached instead of after a full
+	// period, so the first flush lands in [0, P) rather than [P, 2P).
+	if ctx.Canceled() {
+		return
+	}
+	m.doFlushStatsCtx(ctx)
 
 	// The ticker is created after the first flush, otherwise the phase would
 	// drift toward P and a second flush could happen right after the first.
@@ -343,12 +343,24 @@ func (m *baseMeta) doFlushStats() {
 
 func (m *baseMeta) doFlushStatsCtx(ctx Context) {
 	m.lockStats()
+	defer m.unlockStats()
 	if f, ok := m.en.(interface{ flushStatsCtx(Context) }); ok {
 		f.flushStatsCtx(ctx)
-	} else {
-		m.en.doFlushStats()
+		return
 	}
-	m.unlockStats()
+	// Engines without a context-aware flush (SQL/Redis) cannot be canceled
+	// mid-call; run the call detached so shutdown can still proceed at its
+	// deadline instead of blocking sessWG.Wait forever.
+	done := make(chan struct{})
+	go func() {
+		m.en.doFlushStats()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		logger.Warnf("Flush stats interrupted: %s", ctx.Err())
+	}
 }
 
 // statsFlushShutdownBudget leaves headroom under the 30s force-exit in
@@ -363,8 +375,27 @@ func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
 	if f, ok := m.en.(interface{ flushStatsUntil(time.Time) error }); ok {
 		return f.flushStatsUntil(deadline)
 	}
-	m.en.doFlushStats()
-	return nil
+	if deadline.IsZero() {
+		m.en.doFlushStats()
+		return nil
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return context.DeadlineExceeded
+	}
+	done := make(chan struct{})
+	go func() {
+		m.en.doFlushStats()
+		close(done)
+	}()
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return context.DeadlineExceeded
+	}
 }
 
 func (m *baseMeta) syncVolumeStat(ctx Context, used, inodes int64) error {
