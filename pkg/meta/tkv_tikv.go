@@ -120,10 +120,11 @@ func newTikvClient(addr string) (tkvClient, error) {
 
 type tikvTxn struct {
 	*tikv.KVTxn
+	ctx context.Context
 }
 
 func (tx *tikvTxn) get(key []byte) []byte {
-	value, err := tx.Get(context.TODO(), key)
+	value, err := tx.Get(tx.ctx, key)
 	if tikverr.IsErrNotFound(err) {
 		return nil
 	}
@@ -134,7 +135,7 @@ func (tx *tikvTxn) get(key []byte) []byte {
 }
 
 func (tx *tikvTxn) gets(keys ...[]byte) [][]byte {
-	ret, err := tx.BatchGet(context.TODO(), keys)
+	ret, err := tx.BatchGet(tx.ctx, keys)
 	if err != nil {
 		panic(err)
 	}
@@ -346,7 +347,7 @@ func (c *tikvClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 			}
 		}
 	}()
-	if err = f(&kvTxn{&tikvTxn{tx}, retry}); err != nil {
+	if err = f(&kvTxn{&tikvTxn{tx, ctx}, retry}); err != nil {
 		return err
 	}
 	if !tx.IsReadOnly() {
@@ -355,13 +356,29 @@ func (c *tikvClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 	return nil
 }
 
-// isCounterTxn reports whether ctx increments a single-key counter. Such
-// transactions may be retried with the same delta by doFlushStats, so they must
-// use plain 2PC: with 1PC/async commit a client error can leave the commit
-// applied and the next attempt would apply the increment twice.
+// isCounterTxn reports whether ctx increments a single-key counter. Counter
+// transactions use plain 2PC and an idempotency token, so a client error after
+// an ambiguous commit does not apply the same delta twice.
 func isCounterTxn(ctx context.Context) bool {
 	name, _ := ctx.Value(txMethodKey{}).(string)
 	return strings.HasPrefix(name, "incrCounter:")
+}
+
+const statsTsoMaxBackoffMs = 15000 // same as transaction.TsoMaxBackoff in client-go v2.0.7
+
+// begin starts a transaction using the caller's context for TSO lookup.
+// KVStore.Begin otherwise fetches the timestamp with context.Background, so a
+// caller deadline could not cancel a stalled Begin.
+func (c *tikvClient) begin(ctx context.Context, opts ...tikv.TxnOption) (*tikv.KVTxn, error) {
+	if ctx.Value(txSessionKey{}) == nil {
+		bo := tikv.NewBackoffer(ctx, statsTsoMaxBackoffMs)
+		ts, err := c.client.GetTimestampWithRetry(bo, oracle.GlobalTxnScope)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, tikv.WithStartTS(ts))
+	}
+	return c.client.Begin(opts...)
 }
 
 func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (err error) {
@@ -370,7 +387,7 @@ func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 		opts = append(opts, tikv.WithStartTS(val.(uint64)))
 	}
 
-	tx, err := c.client.Begin(opts...)
+	tx, err := c.begin(ctx, opts...)
 	if err != nil {
 		return err
 	}
@@ -384,13 +401,14 @@ func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 			}
 		}
 	}()
-	if err = f(&kvTxn{&tikvTxn{tx}, retry}); err != nil {
+	if err = f(&kvTxn{&tikvTxn{tx, ctx}, retry}); err != nil {
 		return err
 	}
 	if !tx.IsReadOnly() {
-		// Counters are incremented relative to their current value. With
-		// 1PC/async commit a client error can leave the commit applied, and a
-		// retry would add the same delta again. Use plain 2PC for them.
+		// Counter transactions are retried by doFlushStats with the same delta
+		// and token. 1PC/async commit can apply a transaction and still return
+		// an error, so use plain 2PC for them; incrStatsCounter makes the
+		// retry itself idempotent.
 		if !isCounterTxn(ctx) {
 			tx.SetEnable1PC(true)
 			tx.SetEnableAsyncCommit(true)

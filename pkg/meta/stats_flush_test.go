@@ -360,3 +360,52 @@ func (f *failingClient) txn(ctx context.Context, fn func(*kvTxn) error, retry in
 }
 
 func (f *failingClient) close() error { return nil }
+
+type uncertainClient struct {
+	tkvClient
+	memClient tkvClient
+	uncertain atomic.Bool
+	calls     atomic.Int64
+}
+
+func (u *uncertainClient) txn(ctx context.Context, fn func(*kvTxn) error, retry int) error {
+	u.calls.Add(1)
+	err := u.memClient.txn(ctx, fn, retry)
+	if err == nil && u.uncertain.CompareAndSwap(false, true) {
+		// Simulate a commit whose response was lost after it was applied.
+		return errors.New("execution result undetermined")
+	}
+	return err
+}
+
+func TestStatsFlushIdempotentAfterAmbiguousCommit(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.updateStats(4096, 0)
+
+	client := &uncertainClient{tkvClient: km.client, memClient: km.client}
+	km.client = client
+
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after ambiguous commit = %d, err %v, want 4096", v, err)
+	}
+	if km.statsSpacePending != 4096 || km.statsSpaceToken == 0 {
+		t.Fatalf("pending=%d token=%d, want retained pending 4096 and token",
+			km.statsSpacePending, km.statsSpaceToken)
+	}
+
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after retry = %d, err %v, want 4096 (no double count)", v, err)
+	}
+	if km.statsSpacePending != 0 || km.statsSpaceToken != 0 {
+		t.Fatalf("pending=%d token=%d after retry, want cleared", km.statsSpacePending, km.statsSpaceToken)
+	}
+	if v := atomic.LoadInt64(&km.newSpace); v != 0 {
+		t.Fatalf("newSpace = %d after retry, want 0", v)
+	}
+	if got := client.calls.Load(); got != 2 {
+		t.Fatalf("txn calls = %d, want 2", got)
+	}
+}

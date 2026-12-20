@@ -97,6 +97,14 @@ type kvMeta struct {
 	*baseMeta
 	client tkvClient
 	snap   map[Ino]*DumpedEntry
+
+	// Pending counter delta and its idempotency token. Protected by
+	// baseMeta.fsStatsLock; a retry after an ambiguous commit reuses the same
+	// token so an already-applied increment is not counted twice.
+	statsSpacePending  int64
+	statsSpaceToken    int64
+	statsInodesPending int64
+	statsInodesToken   int64
 }
 
 var _ Meta = (*kvMeta)(nil)
@@ -641,23 +649,54 @@ var (
 	statsFlushRetries = 10               // overridable in tests
 )
 
+func newStatsFlushToken() int64 {
+	for {
+		if token := rand.Int63(); token != 0 {
+			return token
+		}
+	}
+}
+
+// statsAckKey records the token of the last counter delta a session applied.
+// It is written in the same transaction as the counter, so retrying an
+// ambiguous commit with the same token is idempotent.
+func (m *kvMeta) statsAckKey(name string) []byte {
+	return m.fmtKey("XFL", name, m.sid)
+}
+
 func (m *kvMeta) doFlushStats() {
-	if space := atomic.LoadInt64(&m.newSpace); space != 0 {
+	if m.statsSpacePending == 0 {
+		if space := atomic.LoadInt64(&m.newSpace); space != 0 {
+			m.statsSpacePending = space
+			m.statsSpaceToken = newStatsFlushToken()
+		}
+	}
+	if space := m.statsSpacePending; space != 0 {
 		ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), statsFlushTimeout)
-		v, err := m.incrCounterCtx(ctx, usedSpace, space)
+		v, err := m.incrStatsCounter(ctx, usedSpace, space, m.statsSpaceToken)
 		ctx.Cancel()
 		if err == nil {
+			m.statsSpacePending = 0
+			m.statsSpaceToken = 0
 			atomic.AddInt64(&m.newSpace, -space)
 			atomic.StoreInt64(&m.usedSpace, v)
 		} else {
 			logger.Warnf("Update space stats: %s", err)
 		}
 	}
-	if inodes := atomic.LoadInt64(&m.newInodes); inodes != 0 {
+	if m.statsInodesPending == 0 {
+		if inodes := atomic.LoadInt64(&m.newInodes); inodes != 0 {
+			m.statsInodesPending = inodes
+			m.statsInodesToken = newStatsFlushToken()
+		}
+	}
+	if inodes := m.statsInodesPending; inodes != 0 {
 		ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), statsFlushTimeout)
-		v, err := m.incrCounterCtx(ctx, totalInodes, inodes)
+		v, err := m.incrStatsCounter(ctx, totalInodes, inodes, m.statsInodesToken)
 		ctx.Cancel()
 		if err == nil {
+			m.statsInodesPending = 0
+			m.statsInodesToken = 0
 			atomic.AddInt64(&m.newInodes, -inodes)
 			atomic.StoreInt64(&m.usedInodes, v)
 		} else {
@@ -1185,6 +1224,28 @@ func (m *kvMeta) incrCounterCtx(ctx Context, name string, value int64) (int64, e
 	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
 		new = tx.incrBy(key, value)
+		m.genLog(tx, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
+		return nil
+	})
+	return new, err
+}
+
+// incrStatsCounter applies a flush delta idempotently: the token is stored
+// next to the counter in the same transaction, so retrying the same pending
+// delta after an ambiguous commit returns the current value without adding it
+// again.
+func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) (int64, error) {
+	var new int64
+	key := m.counterKey(name)
+	ackKey := m.statsAckKey(name)
+	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
+	err := m.txn(ctx, func(tx *kvTxn) error {
+		if parseCounter(tx.get(ackKey)) == token {
+			new = parseCounter(tx.get(key))
+			return nil
+		}
+		new = tx.incrBy(key, value)
+		tx.set(ackKey, packCounter(token))
 		m.genLog(tx, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
 		return nil
 	})
