@@ -2616,39 +2616,68 @@ func TestStatsFlushCleanupTransactionsBounded(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cleanupStatsAck did not return within timeout; cleanup retries unbounded")
 	}
-	if got, want := client.calls.Load(), int64(statsFlushRetries+1); got > want {
-		t.Fatalf("cleanup txn calls = %d, want <= %d (one scan + statsFlushRetries)", got, want)
+	if got, want := client.calls.Load(), int64(statsFlushRetries+2); got > want {
+		t.Fatalf("cleanup txn calls = %d, want <= %d (lease acquire + scan + bounded release retries)", got, want)
 	}
 }
 
-type blockingSimpleTxnClient struct {
+type blockingTxnClient struct {
 	tkvClient
-	release chan struct{}
+	started  chan struct{}
+	release  chan struct{}
+	returned chan struct{}
+	once     sync.Once
+	doneOnce sync.Once
 }
 
-func (c *blockingSimpleTxnClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+func (c *blockingTxnClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.once.Do(func() { close(c.started) })
 	<-c.release
-	return c.tkvClient.simpleTxn(ctx, f, retry)
+	c.doneOnce.Do(func() { close(c.returned) })
+	return errors.New("blocked txn released")
 }
 
 func TestStatsFlushCleanupCursorLoadBounded(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	statsFlushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { statsFlushTimeout = oldTimeout })
+
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
-	client := &blockingSimpleTxnClient{tkvClient: km.client, release: make(chan struct{})}
+	client := &blockingTxnClient{
+		tkvClient: km.client,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+		returned:  make(chan struct{}),
+	}
 	km.client = client
 	done := make(chan error, 1)
 	go func() {
 		done <- km.cleanupStatsAckLocal(Background(), time.Now().Add(-time.Hour).Unix(), time.Now().Unix())
 	}()
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("cleanupStatsAckLocal: %v", err)
-		}
-	case <-time.After(300 * time.Millisecond):
+	case <-client.started:
+	case <-time.After(time.Second):
 		close(client.release)
+		t.Fatal("cleanup cursor txn did not start")
+	}
+	start := time.Now()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		close(client.release)
+		<-client.returned
+		if err == nil {
+			t.Fatal("cleanupStatsAckLocal = nil, want timeout error")
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("cleanup cursor load took %s with 50ms timeout", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(client.release)
+		<-client.returned
 		<-done
-		t.Fatal("cleanup cursor load blocked in simpleTxn")
+		t.Fatal("cleanup cursor load blocked past cleanup timeout")
 	}
 }
 
@@ -2756,4 +2785,182 @@ func TestStatsFlushCloseBoundedWhenBackendIgnoresContext(t *testing.T) {
 		<-done
 		t.Fatal("CloseSession blocked on ctx-ignoring backend past shutdown budget")
 	}
+}
+
+func TestStatsFlushCloseBoundedWhenDeleteAckIgnoresContext(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	oldTimeout := statsFlushTimeout
+	statsFlushShutdownBudget = 150 * time.Millisecond
+	statsFlushTimeout = 150 * time.Millisecond
+	t.Cleanup(func() {
+		statsFlushShutdownBudget = oldBudget
+		statsFlushTimeout = oldTimeout
+	})
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	client := &blockingTxnClient{
+		tkvClient: km.client,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+		returned:  make(chan struct{}),
+	}
+	km.client = client
+	done := make(chan error, 1)
+	go func() { done <- km.CloseSession() }()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		close(client.release)
+		t.Fatal("deleteStatsAck txn did not start")
+	}
+	start := time.Now()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		close(client.release)
+		<-client.returned
+		if err != nil {
+			t.Fatalf("CloseSession = %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("CloseSession took %s with 150ms budget", elapsed)
+		}
+	case <-time.After(600 * time.Millisecond):
+		close(client.release)
+		<-client.returned
+		<-done
+		t.Fatal("CloseSession blocked in deleteStatsAck past shutdown budget")
+	}
+}
+
+func TestStatsFlushEmptyXFEKeysDoNotStarveCleanup(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const victim = uint64(777)
+	old := time.Now().Add(-statsAckStaleGrace - time.Hour).Unix()
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		for i := 0; i < statsAckExpiredVisitBudget; i++ {
+			tx.set(km.statsTombstoneExpiryKey(1, uint64(1000+i)), []byte{})
+		}
+		tx.set(km.statsTombstoneExpiryKey(old, victim), []byte{1})
+		tx.set(km.statsAckTombstoneKey(victim), km.packInt64(old))
+		tx.set(km.statsAckKey(victim, usedSpace), packCounter(7))
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %s", err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		if err := km.cleanupStatsAck(); err != nil {
+			t.Fatalf("cleanup pass %d: %s", pass, err)
+		}
+	}
+	if v, err := km.get(km.statsAckKey(victim, usedSpace)); err != nil || v != nil {
+		t.Fatalf("victim ack after cleanup = %v err=%v, want deleted", v, err)
+	}
+	if v, err := km.get(km.statsTombstoneExpiryKey(1, 1000)); err != nil || v != nil {
+		t.Fatalf("empty XFE key after cleanup = %v err=%v, want deleted", v, err)
+	}
+}
+
+func TestStatsFlushCleanupLeaseSingleFlight(t *testing.T) {
+	conf := DefaultConf()
+	_, km1 := newStatsFlushTestMeta(t, conf)
+	km2 := &kvMeta{baseMeta: newBaseMeta("", conf), client: km1.client, statsLocalSid: km1.statsLocalSid}
+	km2.en = km2
+	now := time.Now()
+	tok, ok, err := km1.acquireCleanupLease(Background(), now)
+	if err != nil || !ok {
+		t.Fatalf("first acquire = ok:%v err:%v, want acquired", ok, err)
+	}
+	tok2, ok2, err2 := km2.acquireCleanupLease(Background(), now)
+	if err2 != nil {
+		t.Fatalf("second acquire: %v", err2)
+	}
+	if ok2 {
+		t.Fatalf("second acquire succeeded while lease held (token %d)", tok2)
+	}
+	km1.releaseCleanupLease(tok)
+	tok3, ok3, err3 := km2.acquireCleanupLease(Background(), now)
+	if err3 != nil || !ok3 {
+		t.Fatalf("acquire after release = ok:%v err:%v, want acquired", ok3, err3)
+	}
+	km2.releaseCleanupLease(tok3)
+}
+
+func TestStatsFlushCleanupTimeoutKeepsBusyAndDoesNotLeakMore(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	statsFlushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { statsFlushTimeout = oldTimeout })
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	client := &blockingTxnClient{
+		tkvClient: km.client,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+		returned:  make(chan struct{}),
+	}
+	km.client = client
+	start := time.Now()
+	err := km.cleanupStatsAck()
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("cleanupStatsAck = nil, want timeout error")
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("cleanupStatsAck took %s with 50ms timeout", elapsed)
+	}
+	// The abandoned transaction keeps the per-process busy flag so a second
+	// cleanup does not start another blocked transaction.
+	secondStart := time.Now()
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("second cleanupStatsAck: %v", err)
+	}
+	if d := time.Since(secondStart); d > 50*time.Millisecond {
+		t.Fatalf("second cleanupStatsAck took %s, want immediate skip", d)
+	}
+	close(client.release)
+	<-client.returned
+	wait := time.Now().Add(time.Second)
+	for km.statsAckCleanupBusy.Load() {
+		if time.Now().After(wait) {
+			t.Fatal("statsAckCleanupBusy not cleared after abandoned task finished")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStatsFlushCloseReuseAfterTimeoutNoSessCtxRace(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 20 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	b := newFakeFlushBase(&idleCloseEngine{})
+	b.msgCallbacks = &msgCallbacks{callbacks: make(map[uint32]MsgCallback)}
+	b.conf.MaxDeletes = 1
+	b.setSessCtx(NewContext(0, 0, []uint32{0}))
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	b.OnMsg(DeleteSlice, func(args ...interface{}) error {
+		once.Do(func() { close(started) })
+		<-release
+		return nil
+	})
+	b.startDeleteSliceTasks()
+	b.deleteSlice(1, 1)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("delete slice worker did not start")
+	}
+	if err := b.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	// Simulate NewSession reusing the same meta while the old worker is stuck.
+	b.setSessCtx(Background())
+	close(release)
+	b.dSliceWG.Wait()
 }

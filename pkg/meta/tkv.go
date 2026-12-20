@@ -110,9 +110,13 @@ type kvMeta struct {
 	statsInodesToken   int64
 	statsLocalSid      uint64 // isolated ack-key namespace for record=false sessions
 
-	// cleanupStatsAck is single-flight per process; cursors are persisted in
-	// XFK keys so cleanup leadership can rotate between mounts.
+	// cleanupStatsAck is single-flight per process and across mounts via a
+	// lease key; cursors are persisted in XFK keys so cleanup leadership can
+	// rotate between mounts.
 	statsAckCleanupBusy atomic.Bool
+	cleanupTaskMu       sync.Mutex
+	cleanupTasks        int
+	cleanupEnded        bool
 }
 
 var _ Meta = (*kvMeta)(nil)
@@ -658,6 +662,13 @@ var (
 	statsFlushRetries = 10               // overridable in tests
 )
 
+// A stats-ack cleanup pass is bounded in wall-clock time and holds a
+// cross-mount lease shorter than the default session refresh cadence.
+var (
+	statsAckCleanupPassTimeout = 8 * time.Second
+	statsAckCleanupLeaseTTL    = 10 * time.Second
+)
+
 func newStatsFlushToken() int64 {
 	for {
 		if token := rand.Int63(); token != 0 {
@@ -865,6 +876,10 @@ func (m *kvMeta) scanRange(ctx Context, prefix, end, start []byte, fetchLimit in
 	}
 	tctx := WrapWithTimeout(ctx, statsFlushTimeout)
 	defer tctx.Cancel()
+	if tctx.Err() != nil {
+		return nil, nil, 0, tctx.Err()
+	}
+	m.cleanupTaskStart()
 	ch := make(chan scanResult, 1)
 	go func() {
 		var values map[string][]byte
@@ -883,6 +898,7 @@ func (m *kvMeta) scanRange(ctx Context, prefix, end, start []byte, fetchLimit in
 			if err == nil && last != nil {
 				res.last = cursorAfter(last)
 			}
+			m.cleanupTaskDone()
 			ch <- res
 		}()
 		err = m.client.txn(tctx, func(tx *kvTxn) error {
@@ -964,9 +980,111 @@ func (m *kvMeta) saveStatsCursor(ctx Context, name string, cursor []byte) {
 // backoff against a pressured metadata store.
 func (m *kvMeta) cleanupTxn(ctx Context, f func(*kvTxn) error) error {
 	tctx := WrapWithTimeout(ctx, statsFlushTimeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
-	err := m.txn(tctx, f, 0)
-	tctx.Cancel()
-	return err
+	defer tctx.Cancel()
+	if tctx.Err() != nil {
+		return tctx.Err()
+	}
+	m.cleanupTaskStart()
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				if e, ok := r.(error); ok {
+					err = e
+				} else {
+					err = fmt.Errorf("cleanup txn panic: %v", r)
+				}
+			}
+			m.cleanupTaskDone()
+			done <- err
+		}()
+		err = m.txn(tctx, f)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-tctx.Done():
+		return tctx.Err()
+	}
+}
+
+func (m *kvMeta) cleanupTaskStart() {
+	m.cleanupTaskMu.Lock()
+	m.cleanupTasks++
+	m.cleanupTaskMu.Unlock()
+}
+
+func (m *kvMeta) cleanupTaskDone() {
+	m.cleanupTaskMu.Lock()
+	m.cleanupTasks--
+	if m.cleanupTasks == 0 && m.cleanupEnded {
+		m.cleanupEnded = false
+		m.statsAckCleanupBusy.Store(false)
+	}
+	m.cleanupTaskMu.Unlock()
+}
+
+func (m *kvMeta) beginCleanupStatsAck() {
+	m.cleanupTaskMu.Lock()
+	m.cleanupEnded = false
+	m.cleanupTaskMu.Unlock()
+}
+
+func (m *kvMeta) finishCleanupStatsAck(leaseToken uint64) {
+	m.cleanupTaskMu.Lock()
+	if m.cleanupTasks > 0 {
+		// Abandoned tasks still running; keep busy (and the lease until its
+		// TTL) so another cleanup pass cannot accumulate more of them.
+		m.cleanupEnded = true
+		m.cleanupTaskMu.Unlock()
+		return
+	}
+	m.cleanupTaskMu.Unlock()
+	if leaseToken != 0 {
+		m.releaseCleanupLease(leaseToken)
+	}
+	m.statsAckCleanupBusy.Store(false)
+}
+
+func (m *kvMeta) acquireCleanupLease(ctx Context, now time.Time) (uint64, bool, error) {
+	key := m.statsCursorKey("cleanupLease")
+	token := uint64(newStatsFlushToken())
+	val := make([]byte, 16)
+	binary.BigEndian.PutUint64(val[:8], uint64(now.Add(statsAckCleanupLeaseTTL).Unix()))
+	binary.BigEndian.PutUint64(val[8:], token)
+	acquired := false
+	err := m.cleanupTxn(ctx, func(tx *kvTxn) error {
+		cur := tx.get(key)
+		if len(cur) >= 16 {
+			exp := int64(binary.BigEndian.Uint64(cur[:8]))
+			if statsNow().Unix() < exp {
+				return nil
+			}
+		}
+		tx.set(key, val)
+		acquired = true
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	if !acquired {
+		return 0, false, nil
+	}
+	return token, true, nil
+}
+
+func (m *kvMeta) releaseCleanupLease(token uint64) {
+	key := m.statsCursorKey("cleanupLease")
+	_ = m.cleanupTxn(Background(), func(tx *kvTxn) error {
+		cur := tx.get(key)
+		if len(cur) < 16 || binary.BigEndian.Uint64(cur[8:]) != token {
+			return nil
+		}
+		tx.delete(key)
+		return nil
+	})
 }
 
 func (m *kvMeta) cleanupStatsAck() error {
@@ -980,22 +1098,34 @@ func (m *kvMeta) cleanupStatsAckCtx(ctx Context) error {
 	if !m.statsAckCleanupBusy.CompareAndSwap(false, true) {
 		return nil
 	}
-	defer m.statsAckCleanupBusy.Store(false)
+	m.beginCleanupStatsAck()
 	now := statsNow()
+	passCtx := WrapWithTimeout(ctx, statsAckCleanupPassTimeout)
+	defer passCtx.Cancel()
+	leaseToken, acquired, err := m.acquireCleanupLease(passCtx, now)
+	if err != nil {
+		m.finishCleanupStatsAck(0)
+		return err
+	}
+	if !acquired {
+		m.finishCleanupStatsAck(0)
+		return nil
+	}
 	cutoff := now.Add(-statsAckStaleGrace).Unix()
-	if err := m.cleanupStatsAckTombstones(ctx, cutoff, now.Unix()); err != nil {
-		return err
+	var cleanErr error
+	if err := m.cleanupStatsAckTombstones(passCtx, cutoff, now.Unix()); err != nil {
+		cleanErr = err
+	} else if passCtx.Canceled() {
+		cleanErr = passCtx.Err()
+	} else if err := m.cleanupStatsAckLocal(passCtx, cutoff, now.Unix()); err != nil {
+		cleanErr = err
+	} else if passCtx.Canceled() {
+		cleanErr = passCtx.Err()
+	} else {
+		cleanErr = m.cleanupStatsAckOrphans(passCtx, now.Unix())
 	}
-	if ctx.Canceled() {
-		return nil
-	}
-	if err := m.cleanupStatsAckLocal(ctx, cutoff, now.Unix()); err != nil {
-		return err
-	}
-	if ctx.Canceled() {
-		return nil
-	}
-	return m.cleanupStatsAckOrphans(ctx, now.Unix())
+	m.finishCleanupStatsAck(leaseToken)
+	return cleanErr
 }
 
 func mapSortedKeys(vals map[string][]byte) []string {
@@ -1089,7 +1219,13 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 			sessVal := res[mt.off+2]
 			ackSpace := res[mt.off+3]
 			ackInodes := res[mt.off+4]
+			if mt.ts > cutoff {
+				continue
+			}
 			if len(xfeVal) == 0 {
+				// Empty-valued index entry: remove it so it cannot consume
+				// the visit budget forever.
+				tx.delete(mt.xfe)
 				continue
 			}
 			if len(tombVal) == 0 {
@@ -1431,8 +1567,8 @@ func (m *kvMeta) doRefreshSession() error {
 	defer m.unlockStats()
 	var spaceAck, inodesAck, tombRaw []byte
 	parent := Background()
-	if m.sessCtx != nil {
-		parent = m.sessCtx
+	if ctx := m.getSessCtx(); ctx != nil {
+		parent = ctx
 	}
 	ctx := WrapWithTimeout(parent, statsFlushTimeout)
 	err = m.txn(ctx, func(tx *kvTxn) error {

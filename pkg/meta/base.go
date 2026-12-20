@@ -295,8 +295,9 @@ type baseMeta struct {
 	reviveMu     chan struct{} // serialize session revival with CloseSession cleanup
 	aclCache     aclAPI.Cache
 
-	sessCtx Context
-	sessWG  sessionWaitGroup
+	sessCtxMu sync.RWMutex
+	sessCtx   Context
+	sessWG    sessionWaitGroup
 
 	dSliceMu sync.Mutex
 	dSliceWG sessionWaitGroup
@@ -576,7 +577,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 
 	go func() {
 		for {
-			if m.sessCtx != nil && m.sessCtx.Canceled() {
+			if ctx := m.getSessCtx(); ctx != nil && ctx.Canceled() {
 				return
 			}
 			var totalSpace, availSpace, iused, iavail uint64
@@ -594,7 +595,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 
 	go func() {
 		for {
-			if m.sessCtx != nil && m.sessCtx.Canceled() {
+			if ctx := m.getSessCtx(); ctx != nil && ctx.Canceled() {
 				return
 			}
 			m.cleanupQuotaMetrics()
@@ -787,8 +788,8 @@ func (m *baseMeta) currentSessionInfo() []byte {
 }
 
 func (m *baseMeta) NewSession(record bool) error {
-	m.sessCtx = Background()
-	ctx := m.sessCtx
+	m.setSessCtx(Background())
+	ctx := m.getSessCtx()
 	go m.refresh(ctx)
 
 	if err := m.en.cacheACLs(ctx); err != nil {
@@ -855,13 +856,14 @@ func (m *baseMeta) startDeleteSliceTasks() {
 	m.sessWG.Add(m.conf.MaxDeletes)
 	m.dSliceWG.Add(m.conf.MaxDeletes)
 	m.dslices = make(chan Slice, m.conf.MaxDeletes*10240)
+	ctx := m.getSessCtx()
 	for i := 0; i < m.conf.MaxDeletes; i++ {
-		go func(dslices chan Slice) {
+		go func(ctx Context, dslices chan Slice) {
 			defer m.sessWG.Done()
 			defer m.dSliceWG.Done()
 			for {
 				select {
-				case <-m.sessCtx.Done():
+				case <-ctx.Done():
 					return
 				case s, ok := <-dslices:
 					if !ok {
@@ -870,7 +872,7 @@ func (m *baseMeta) startDeleteSliceTasks() {
 					m.deleteSlice_(s.Id, s.Size)
 				}
 			}
-		}(m.dslices)
+		}(ctx, m.dslices)
 	}
 }
 
@@ -907,6 +909,19 @@ func (m *baseMeta) OnReload(fn func(f *Format)) {
 const UmountCode = 11
 
 // reloadFormat reloads the stored format and republishes it.
+func (m *baseMeta) setSessCtx(ctx Context) {
+	m.sessCtxMu.Lock()
+	m.sessCtx = ctx
+	m.sessCtxMu.Unlock()
+}
+
+func (m *baseMeta) getSessCtx() Context {
+	m.sessCtxMu.RLock()
+	ctx := m.sessCtx
+	m.sessCtxMu.RUnlock()
+	return ctx
+}
+
 func (m *baseMeta) reloadFormat() {
 	old := m.getFormat()
 	format, err := m.loadFormat(false)
@@ -1048,8 +1063,8 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 func (m *baseMeta) CloseSession() error {
 	deadline := time.Now().Add(statsFlushShutdownBudget)
 	m.umounting.Store(true)
-	if m.sessCtx != nil {
-		m.sessCtx.Cancel()
+	if ctx := m.getSessCtx(); ctx != nil {
+		ctx.Cancel()
 	}
 	// Stats flush is best-effort at shutdown: bound it by the shared deadline
 	// and keep it out of the returned error so a slow meta backend cannot make
@@ -1096,8 +1111,21 @@ func (m *baseMeta) CloseSession() error {
 	m.sessWG.WaitBefore(deadline, "wait for session workers")
 	if !m.conf.ReadOnly && flushErr == nil {
 		if cleaner, ok := m.en.(interface{ deleteStatsAck(time.Time) error }); ok {
-			if cleanErr := cleaner.deleteStatsAck(deadline); cleanErr != nil {
-				logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
+			if rem := time.Until(deadline); rem <= 0 {
+				logger.Warnf("Skip delete stats ack keys for session %d: shutdown budget exhausted", m.sid)
+			} else {
+				done := make(chan error, 1)
+				go func() { done <- cleaner.deleteStatsAck(deadline) }()
+				timer := time.NewTimer(rem)
+				select {
+				case cleanErr := <-done:
+					if cleanErr != nil {
+						logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
+					}
+				case <-timer.C:
+					logger.Warnf("Delete stats ack keys for session %d exceeded shutdown budget", m.sid)
+				}
+				timer.Stop()
 			}
 		}
 	}
@@ -3037,7 +3065,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	// avoid too many or duplicated compaction
 	k := uint64(inode) + (uint64(indx) << 40)
 	m.Lock()
-	if m.sessCtx != nil && m.sessCtx.Canceled() {
+	if ctx := m.getSessCtx(); ctx != nil && ctx.Canceled() {
 		m.Unlock()
 		return
 	}
@@ -3238,8 +3266,14 @@ func (m *baseMeta) deleteSlice(id uint64, size uint32) {
 		m.deleteSlice_(id, size)
 		return
 	}
+	ctx := m.getSessCtx()
+	if ctx == nil {
+		m.dSliceMu.Unlock()
+		m.deleteSlice_(id, size)
+		return
+	}
 	select {
-	case <-m.sessCtx.Done():
+	case <-ctx.Done():
 	case m.dslices <- Slice{Id: id, Size: size}:
 	}
 	m.dSliceMu.Unlock()
