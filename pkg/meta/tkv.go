@@ -684,7 +684,7 @@ func newStatsFlushToken() int64 {
 // cleanup deliberately leaves it alone because a cleaned session may revive
 // through doRefreshSession while a pending retry is still in flight.
 func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
-	if isLocalStatsSid(sid) {
+	if m.isLocalStatsSid(sid) {
 		// record=false sessions have no SE row or tombstone, so their ack keys
 		// live in a separate prefix that cleanup can age out by itself.
 		return m.fmtKey("XFM", name, sid)
@@ -692,8 +692,11 @@ func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
 	return m.fmtKey("XFL", name, sid)
 }
 
-func isLocalStatsSid(sid uint64) bool {
-	return sid&(1<<63) != 0
+// isLocalStatsSid reports whether sid is this process's record=false
+// namespace. Recorded sids come from _JFS_META_SID and may use any uint64
+// value, including bit 63, so equality is used instead of a sentinel bit.
+func (m *kvMeta) isLocalStatsSid(sid uint64) bool {
+	return m.statsLocalSid != 0 && sid == m.statsLocalSid
 }
 
 // statsNow is overridable in tests to age tombstones/ack keys without sleeping.
@@ -1055,6 +1058,7 @@ func (m *kvMeta) acquireCleanupLease(ctx Context, now time.Time) (uint64, bool, 
 	binary.BigEndian.PutUint64(val[8:], token)
 	acquired := false
 	err := m.cleanupTxn(ctx, func(tx *kvTxn) error {
+		acquired = false
 		cur := tx.get(key)
 		if len(cur) >= 16 {
 			exp := int64(binary.BigEndian.Uint64(cur[:8]))
@@ -1401,7 +1405,7 @@ func (m *kvMeta) cleanupStatsAckOrphans(ctx Context, now int64) error {
 					for _, k := range batch {
 						key := []byte(k)
 						sid := binary.BigEndian.Uint64(key[len(key)-8:])
-						if isLocalStatsSid(sid) {
+						if m.isLocalStatsSid(sid) {
 							continue
 						}
 						metas = append(metas, orphanMeta{
@@ -1624,6 +1628,10 @@ func resolveStatsPending(pending, token, counter *int64, ack, tombRaw []byte, is
 
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	var fail bool
+	// Remember the session row as it was when cleanup started. If it is
+	// created or refreshed while cleanup scans locks/inodes, the final
+	// transaction must not delete the newer session.
+	initialSess, _ := m.get(m.sessionKey(sid))
 	// release locks
 	ctx := Background()
 	if flocks, err := m.scanValues(ctx, m.fmtKey("F"), -1, nil); err == nil {
@@ -1697,6 +1705,9 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	}
 	return m.txn(ctx, func(tx *kvTxn) error {
+		if cur := tx.get(m.sessionKey(sid)); !bytes.Equal(cur, initialSess) {
+			return nil
+		}
 		tx.delete(m.sessionKey(sid))
 		tx.delete(m.legacySessionKey(sid))
 		tx.delete(m.sessionInfoKey(sid))
@@ -2135,7 +2146,7 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 	err := m.txn(ctx, func(tx *kvTxn) error {
 		ack := tx.get(ackKey)
 		if parseStatsAckToken(ack) == token {
-			if isLocalStatsSid(sid) {
+			if m.isLocalStatsSid(sid) {
 				// Refresh the liveness timestamp (and clear a reclaimed flag)
 				// while the owning process is still retrying this token.
 				tx.set(ackKey, packLocalStatsAck(token, statsNow().Unix()))
@@ -2158,7 +2169,7 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 			}
 		}
 		new = tx.incrBy(key, value)
-		if isLocalStatsSid(sid) {
+		if m.isLocalStatsSid(sid) {
 			tx.set(ackKey, packLocalStatsAck(token, statsNow().Unix()))
 		} else {
 			tx.set(ackKey, packCounter(token))

@@ -998,7 +998,15 @@ func (m *baseMeta) refresh(ctx Context) {
 			return
 		}
 		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
-			m.lockRevive()
+			if !m.lockReviveBefore(time.Now().Add(statsFlushTimeout)) {
+				if m.umounting.Load() {
+					return
+				}
+				if ctx.Canceled() {
+					return
+				}
+				continue
+			}
 			if m.umounting.Load() {
 				m.unlockRevive()
 				return

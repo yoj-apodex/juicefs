@@ -17,7 +17,9 @@
 package meta
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"runtime"
@@ -2960,7 +2962,189 @@ func TestStatsFlushCloseReuseAfterTimeoutNoSessCtxRace(t *testing.T) {
 		t.Fatalf("CloseSession: %v", err)
 	}
 	// Simulate NewSession reusing the same meta while the old worker is stuck.
-	b.setSessCtx(Background())
+	setterDone := make(chan struct{})
+	go func() {
+		b.setSessCtx(Background())
+		close(setterDone)
+	}()
+	time.Sleep(50 * time.Millisecond)
 	close(release)
+	<-setterDone
 	b.dSliceWG.Wait()
+}
+
+type leaseRetryClient struct {
+	tkvClient
+	key   []byte
+	calls atomic.Int32
+}
+
+func (c *leaseRetryClient) shouldRetry(error) bool { return true }
+
+func (c *leaseRetryClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	if c.calls.Add(1) == 1 {
+		// First attempt writes a lease, then loses it to another mount's
+		// active lease and returns a retryable conflict.
+		if err := c.tkvClient.txn(ctx, f, retry); err != nil {
+			return err
+		}
+		val := make([]byte, 16)
+		binary.BigEndian.PutUint64(val[:8], uint64(statsNow().Add(time.Minute).Unix()))
+		binary.BigEndian.PutUint64(val[8:], 999)
+		if err := c.tkvClient.txn(ctx, func(tx *kvTxn) error {
+			tx.set(c.key, val)
+			return nil
+		}, 0); err != nil {
+			return err
+		}
+		return errors.New("write conflict: injected")
+	}
+	return c.tkvClient.txn(ctx, f, retry)
+}
+
+func TestStatsFlushCleanupLeaseRetryDoesNotFakeAcquire(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	client := &leaseRetryClient{tkvClient: km.client, key: km.statsCursorKey("cleanupLease")}
+	km.client = client
+	if _, ok, err := km.acquireCleanupLease(Background(), time.Now()); err != nil || ok {
+		t.Fatalf("acquireCleanupLease after conflict = ok:%v err:%v, want not acquired", ok, err)
+	}
+	if client.calls.Load() < 2 {
+		t.Fatalf("txn calls = %d, want retry after conflict", client.calls.Load())
+	}
+}
+
+func TestStatsFlushHighBitRecordedSidUsesRecordedNamespace(t *testing.T) {
+	oldNow := statsNow
+	now := time.Now()
+	statsNow = func() time.Time { return now }
+	t.Cleanup(func() { statsNow = oldNow })
+
+	conf := DefaultConf()
+	conf.Sid = (uint64(1) << 63) | 42
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = conf.Sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	ackKey := km.statsAckKey(km.sid, usedSpace)
+	if !bytes.HasPrefix(ackKey, km.fmtKey("XFL")) {
+		t.Fatalf("high-bit recorded sid ack key = %q, want XFL recorded namespace", ackKey)
+	}
+	km.updateStats(4096, 0)
+	base := km.client
+	unc := &uncertainClient{tkvClient: base, memClient: base}
+	km.client = unc
+	km.doFlushStats()
+	if km.statsSpacePending != 4096 {
+		t.Fatalf("pending after ambiguous commit = %d, want 4096", km.statsSpacePending)
+	}
+	km.client = base
+	statsNow = func() time.Time { return now.Add(25 * time.Hour) }
+	for pass := 0; pass < 2; pass++ {
+		if err := km.cleanupStatsAck(); err != nil {
+			t.Fatalf("cleanup pass %d: %s", pass, err)
+		}
+		statsNow = func() time.Time { return now.Add(49 * time.Hour) }
+	}
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after idempotent retry = %d err=%v, want 4096", v, err)
+	}
+}
+
+type blockTxnClient struct {
+	tkvClient
+	started  chan struct{}
+	release  chan struct{}
+	returned chan struct{}
+	once     sync.Once
+	doneOnce sync.Once
+}
+
+func (c *blockTxnClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	c.doneOnce.Do(func() { close(c.returned) })
+	return c.tkvClient.txn(ctx, f, retry)
+}
+
+func TestStatsFlushStaleCleanupSkipsRecreatedSession(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	base := km.client
+	client := &blockTxnClient{
+		tkvClient: base,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+		returned:  make(chan struct{}),
+	}
+	km.client = client
+	const sid = uint64(42)
+	done := make(chan error, 1)
+	go func() { done <- km.doCleanStaleSession(sid) }()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		close(client.release)
+		t.Fatal("stale cleanup final txn did not start")
+	}
+	expire := time.Now().Add(time.Hour).Unix()
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(sid), km.packInt64(expire))
+		tx.set(km.sessionInfoKey(sid), []byte("{}"))
+		return nil
+	}, 0); err != nil {
+		close(client.release)
+		t.Fatalf("create session: %s", err)
+	}
+	close(client.release)
+	if err := <-done; err != nil {
+		t.Fatalf("doCleanStaleSession: %s", err)
+	}
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		if got := tx.get(km.sessionKey(sid)); len(got) == 0 {
+			return errors.New("session row deleted")
+		}
+		return nil
+	}, 0); err != nil {
+		t.Fatalf("session row after cleanup: %s", err)
+	}
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		if len(tx.get(km.statsAckTombstoneKey(sid))) > 0 {
+			return errors.New("tombstone written for recreated session")
+		}
+		return nil
+	}, 0); err != nil {
+		t.Fatalf("tombstone after cleanup: %s", err)
+	}
+}
+
+func TestRefreshDoesNotBlockForeverOnStuckReviveLock(t *testing.T) {
+	oldTimeout := statsFlushTimeout
+	statsFlushTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { statsFlushTimeout = oldTimeout })
+
+	eng := &refreshTestEngine{}
+	b := newRefreshTestBase(eng, 10*time.Millisecond)
+	b.lockRevive()
+	ctx := NewContext(0, 0, []uint32{0})
+	done := make(chan struct{})
+	go func() {
+		b.refresh(ctx)
+		close(done)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if eng.calls.Load() != 0 {
+		t.Fatal("doRefreshSession called while revive lock held")
+	}
+	ctx.Cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		b.unlockRevive()
+		t.Fatal("refresh blocked on revive lock despite canceled ctx")
+	}
+	b.unlockRevive()
 }
