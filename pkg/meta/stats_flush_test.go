@@ -3170,30 +3170,32 @@ func TestStatsFlushRecordFalseWithConfSidUsesLocalNamespace(t *testing.T) {
 	conf := DefaultConf()
 	conf.Sid = 42
 	conf.StatsFlushPeriod = time.Hour
+	conf.Heartbeat = 10 * time.Millisecond
+	conf.NoBGJob = true
 	_, km := newStatsFlushTestMeta(t, conf)
+	recordedAck := km.statsAckKey(42, usedSpace)
+	expire := time.Now().Add(time.Hour).Unix()
+	seedSess := km.packInt64(expire)
+	if err := km.setValue(recordedAck, packCounter(999)); err != nil {
+		t.Fatalf("seed recorded ack: %s", err)
+	}
+	if err := km.setValue(km.sessionKey(42), seedSess); err != nil {
+		t.Fatalf("seed recorded session: %s", err)
+	}
 	if err := km.NewSession(false); err != nil {
 		t.Fatalf("NewSession: %s", err)
 	}
-	defer func() {
-		if err := km.CloseSession(); err != nil {
-			t.Fatalf("CloseSession: %v", err)
-		}
-	}()
+	// Give refresh a chance to run; localStatsSession must skip doRefreshSession.
+	time.Sleep(120 * time.Millisecond)
+	if v, err := km.get(km.sessionKey(42)); err != nil || !bytes.Equal(v, seedSess) {
+		t.Fatalf("recorded session row changed by local refresh = %v err=%v", v, err)
+	}
 	if got := km.statsAckSid(); got != km.statsLocalSid {
 		t.Fatalf("statsAckSid = %d, want local sid %d", got, km.statsLocalSid)
 	}
 	localAck := km.statsAckKey(km.statsAckSid(), usedSpace)
 	if !bytes.HasPrefix(localAck, km.fmtKey("XFM")) {
 		t.Fatalf("record=false ack key = %q, want XFM", localAck)
-	}
-	// Another recorded session with the same sid keeps its XFL ack and row.
-	recordedAck := km.statsAckKey(42, usedSpace)
-	expire := time.Now().Add(time.Hour).Unix()
-	if err := km.setValue(recordedAck, packCounter(999)); err != nil {
-		t.Fatalf("seed recorded ack: %s", err)
-	}
-	if err := km.setValue(km.sessionKey(42), km.packInt64(expire)); err != nil {
-		t.Fatalf("seed recorded session: %s", err)
 	}
 	km.updateStats(4096, 0)
 	km.doFlushStats()
@@ -3202,6 +3204,18 @@ func TestStatsFlushRecordFalseWithConfSidUsesLocalNamespace(t *testing.T) {
 	}
 	if v, err := km.get(recordedAck); err != nil || parseStatsAckToken(v) != 999 {
 		t.Fatalf("recorded ack after local flush = %v err=%v, want unchanged 999", v, err)
+	}
+	if err := km.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if v, err := km.get(km.sessionKey(42)); err != nil || !bytes.Equal(v, seedSess) {
+		t.Fatalf("recorded session row after CloseSession = %v err=%v, want preserved", v, err)
+	}
+	if v, err := km.get(recordedAck); err != nil || parseStatsAckToken(v) != 999 {
+		t.Fatalf("recorded ack after CloseSession = %v err=%v, want preserved", v, err)
+	}
+	if v, err := km.get(km.statsAckTombstoneKey(42)); err != nil || len(v) != 0 {
+		t.Fatalf("tombstone for recorded sid after local CloseSession = %v err=%v, want absent", v, err)
 	}
 }
 
@@ -3224,7 +3238,14 @@ func TestStatsFlushDeleteAckSkipsReusedSessionOrRow(t *testing.T) {
 	if v, err := km.get(ack); err != nil || len(v) == 0 {
 		t.Fatalf("ack after delete with live session = %v err=%v, want kept", v, err)
 	}
-	// A newer session epoch also keeps the ack.
+	// A newer session epoch also keeps the ack even when the session row is
+	// absent; current epoch then deletes it.
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.delete(km.sessionKey(sid))
+		return nil
+	}); err != nil {
+		t.Fatalf("delete session row: %v", err)
+	}
 	epoch := km.sessionEpoch.Load()
 	km.sessionEpoch.Add(1)
 	if err := km.deleteStatsAckEpoch(time.Now().Add(time.Second), epoch); err != nil {
@@ -3232,5 +3253,180 @@ func TestStatsFlushDeleteAckSkipsReusedSessionOrRow(t *testing.T) {
 	}
 	if v, err := km.get(ack); err != nil || len(v) == 0 {
 		t.Fatalf("ack after delete with stale epoch = %v err=%v, want kept", v, err)
+	}
+	if err := km.deleteStatsAckEpoch(time.Now().Add(time.Second), km.sessionEpoch.Load()); err != nil {
+		t.Fatalf("deleteStatsAckEpoch current: %v", err)
+	}
+	if v, err := km.get(ack); err != nil || len(v) != 0 {
+		t.Fatalf("ack after delete with current epoch = %v err=%v, want deleted", v, err)
+	}
+}
+
+type blockingCleanupEngine struct {
+	engine
+	entered chan struct{}
+	release chan struct{}
+	done    chan struct{}
+}
+
+func (e *blockingCleanupEngine) doFlushStats()                                  {}
+func (e *blockingCleanupEngine) getCounter(string) (int64, error)               { return 0, nil }
+func (e *blockingCleanupEngine) doUpdateDirStat(Context, map[Ino]dirStat) error { return nil }
+func (e *blockingCleanupEngine) doFlushQuotas(Context, []*iQuota) error         { return nil }
+func (e *blockingCleanupEngine) doDeleteSlice(uint64, uint32) error             { return nil }
+func (e *blockingCleanupEngine) doCleanStaleSession(uint64) error {
+	close(e.entered)
+	<-e.release
+	close(e.done)
+	return nil
+}
+
+func TestStatsFlushCloseTimeoutReleasesReviveMu(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 50 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	eng := &blockingCleanupEngine{entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	b.sid = 1
+	if err := b.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	select {
+	case <-eng.entered:
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("cleanup did not start")
+	}
+	if !b.lockReviveBefore(time.Now().Add(10 * time.Millisecond)) {
+		close(eng.release)
+		t.Fatal("reviveMu still held after CloseSession returned")
+	}
+	b.unlockRevive()
+	close(eng.release)
+	select {
+	case <-eng.done:
+	case <-time.After(time.Second):
+		t.Fatal("stale cleanup goroutine did not finish")
+	}
+	// The abandoned goroutine must not unlock reviveMu a second time.
+	if !b.lockReviveBefore(time.Now().Add(10 * time.Millisecond)) {
+		t.Fatal("reviveMu not free after abandoned cleanup finished")
+	}
+	b.unlockRevive()
+}
+
+type blockingQuotaEngine struct {
+	engine
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (e *blockingQuotaEngine) doFlushStats()                                  {}
+func (e *blockingQuotaEngine) getCounter(string) (int64, error)               { return 0, nil }
+func (e *blockingQuotaEngine) doUpdateDirStat(Context, map[Ino]dirStat) error { return nil }
+func (e *blockingQuotaEngine) doCleanStaleSession(uint64) error               { return nil }
+func (e *blockingQuotaEngine) doDeleteSlice(uint64, uint32) error             { return nil }
+func (e *blockingQuotaEngine) doFlushQuotas(Context, []*iQuota) error {
+	if e.calls.Add(1) == 1 {
+		close(e.entered)
+	}
+	<-e.release
+	return errors.New("blocked quota flush")
+}
+
+func TestStatsFlushCloseDoesNotLeakQuotaFlushWaiter(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 80 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	eng := &blockingQuotaEngine{entered: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	b.setFormat(&Format{DirStats: true})
+	b.dirQuotas = map[uint64]*Quota{1: {newSpace: 1}}
+	bgDone := make(chan struct{})
+	go func() {
+		b.doFlushQuotas()
+		close(bgDone)
+	}()
+	select {
+	case <-eng.entered:
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("background quota flush did not start")
+	}
+	start := time.Now()
+	if err := b.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("CloseSession took %s, want bounded", elapsed)
+	}
+	close(eng.release)
+	<-bgDone
+	time.Sleep(50 * time.Millisecond)
+	if got := eng.calls.Load(); got != 1 {
+		t.Fatalf("quota flush calls = %d, want 1 (abandoned CloseSession step must not run after release)", got)
+	}
+}
+
+func TestStatsFlushStaleCleanupAbandonedDoesNotDeleteReusedState(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	base := km.client
+	const sid = uint64(1)
+	km.sid = sid
+	km.localStatsSession.Store(false)
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	client := &blockTxnClient{
+		tkvClient: base,
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+		returned:  make(chan struct{}),
+	}
+	km.client = client
+	done := make(chan error, 1)
+	go func() { done <- km.doCleanStaleSession(sid) }()
+	select {
+	case <-client.started:
+	case <-time.After(time.Second):
+		close(client.release)
+		t.Fatal("stale cleanup did not start")
+	}
+	const ino Ino = 12345
+	expire := time.Now().Add(time.Hour).Unix()
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(sid), km.packInt64(expire))
+		tx.set(km.sessionInfoKey(sid), []byte("{}"))
+		tx.set(km.inodeKey(ino), km.marshal(&Attr{Length: 4096}))
+		tx.set(km.sustainedKey(sid, ino), []byte{1})
+		return nil
+	}, 0); err != nil {
+		close(client.release)
+		t.Fatalf("reuse state: %s", err)
+	}
+	close(client.release)
+	if err := <-done; err != nil {
+		t.Fatalf("doCleanStaleSession: %s", err)
+	}
+	if err := base.txn(Background(), func(tx *kvTxn) error {
+		if v := tx.get(km.sessionKey(sid)); len(v) == 0 {
+			return errors.New("reused session row deleted")
+		}
+		if v := tx.get(km.inodeKey(ino)); len(v) == 0 {
+			return errors.New("reused inode deleted")
+		}
+		if v := tx.get(km.sustainedKey(sid, ino)); len(v) == 0 {
+			return errors.New("reused sustained key deleted")
+		}
+		if v := tx.get(km.statsAckTombstoneKey(sid)); len(v) > 0 {
+			return errors.New("tombstone written for reused session")
+		}
+		return nil
+	}, 0); err != nil {
+		t.Fatalf("state after abandoned cleanup: %s", err)
 	}
 }

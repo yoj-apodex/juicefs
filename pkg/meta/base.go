@@ -1095,20 +1095,35 @@ func (m *baseMeta) CloseSession() error {
 			logger.Warnf("Skip clean stale session %d: revive lock busy before shutdown deadline", m.sid)
 		} else {
 			cleaned = true
+			var unlocked atomic.Bool
+			release := func() {
+				if unlocked.CompareAndSwap(false, true) {
+					m.unlockRevive()
+				}
+			}
 			done := make(chan error, 1)
 			go func() {
 				cleanErr := m.en.doCleanStaleSession(m.sid)
-				m.unlockRevive()
+				release()
 				done <- cleanErr
 			}()
-			select {
-			case cleanErr := <-done:
-				if cleanErr != nil {
-					logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
-					err = cleanErr
-				}
-			case <-time.After(time.Until(deadline)):
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				release()
 				logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
+			} else {
+				timer := time.NewTimer(rem)
+				select {
+				case cleanErr := <-done:
+					timer.Stop()
+					if cleanErr != nil {
+						logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
+						err = cleanErr
+					}
+				case <-timer.C:
+					release()
+					logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
+				}
 			}
 		}
 	}
@@ -1159,7 +1174,14 @@ func (m *baseMeta) flushSessionBefore(deadline time.Time) error {
 	}
 	err := m.flushStatsBefore(deadline)
 	m.runBoundedStep(deadline, "flush dir stat", m.doFlushDirStat)
-	m.runBoundedStep(deadline, "flush quotas", m.doFlushQuotas)
+	quotaCtx := Background()
+	if !deadline.IsZero() {
+		if rem := time.Until(deadline); rem > 0 {
+			quotaCtx = WrapWithTimeout(Background(), rem)
+			defer quotaCtx.Cancel()
+		}
+	}
+	m.runBoundedStep(deadline, "flush quotas", func() { m.doFlushQuotasCtx(quotaCtx) })
 	logger.Infof("flush session %d:", m.sid)
 	return err
 }

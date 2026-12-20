@@ -679,7 +679,7 @@ func (m *baseMeta) flushQuotas(ctx Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.doFlushQuotas()
+			m.doFlushQuotasCtx(ctx)
 		}
 	}
 }
@@ -708,10 +708,38 @@ func (m *baseMeta) updateQuota(q *Quota, newSpace, newInodes int64) {
 }
 
 func (m *baseMeta) doFlushQuotas() {
+	m.doFlushQuotasCtx(Background())
+}
+
+func (m *baseMeta) lockQuotasFlush(ctx Context) bool {
+	for {
+		if ctx.Canceled() {
+			return false
+		}
+		if m.quotasFlushLock.TryLock() {
+			if ctx.Canceled() {
+				m.quotasFlushLock.Unlock()
+				return false
+			}
+			return true
+		}
+		timer := time.NewTimer(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
+func (m *baseMeta) doFlushQuotasCtx(ctx Context) {
 	if !m.getFormat().DirStats && !m.getFormat().UserGroupQuota {
 		return
 	}
-	m.quotasFlushLock.Lock()
+	if !m.lockQuotasFlush(ctx) {
+		return
+	}
 	defer m.quotasFlushLock.Unlock()
 
 	var allQuotas []*iQuota
@@ -721,10 +749,10 @@ func (m *baseMeta) doFlushQuotas() {
 	allQuotas = append(allQuotas, m.collectQuotas(GroupQuotaType, m.groupQuotas)...)
 	m.quotaMu.RUnlock()
 
-	if len(allQuotas) == 0 {
+	if len(allQuotas) == 0 || ctx.Canceled() {
 		return
 	}
-	if err := m.en.doFlushQuotas(Background(), allQuotas); err != nil {
+	if err := m.en.doFlushQuotas(ctx, allQuotas); err != nil {
 		logger.Warnf("Flush quotas: %s", err)
 		return
 	}

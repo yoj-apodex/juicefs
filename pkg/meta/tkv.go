@@ -1650,9 +1650,31 @@ func resolveStatsPending(pending, token, counter *int64, ack, tombRaw []byte, is
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	var fail bool
 	// Remember the session row as it was when cleanup started. If it is
-	// created or refreshed while cleanup scans locks/inodes, the final
-	// transaction must not delete the newer session.
-	initialSess, _ := m.get(m.sessionKey(sid))
+	// created or refreshed while cleanup scans locks/inodes, cleanup must not
+	// delete the newer session's row, locks or sustained inodes.
+	initialSess, err := m.get(m.sessionKey(sid))
+	if err != nil {
+		return err
+	}
+	initialInfo, err := m.get(m.sessionInfoKey(sid))
+	if err != nil {
+		return err
+	}
+	changedInTx := func(tx *kvTxn) bool {
+		return !bytes.Equal(tx.get(m.sessionKey(sid)), initialSess) ||
+			!bytes.Equal(tx.get(m.sessionInfoKey(sid)), initialInfo)
+	}
+	sessionChanged := func() (bool, error) {
+		curSess, err := m.get(m.sessionKey(sid))
+		if err != nil {
+			return false, err
+		}
+		curInfo, err := m.get(m.sessionInfoKey(sid))
+		if err != nil {
+			return false, err
+		}
+		return !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo), nil
+	}
 	// release locks
 	ctx := Background()
 	if flocks, err := m.scanValues(ctx, m.fmtKey("F"), -1, nil); err == nil {
@@ -1661,6 +1683,9 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 			for o := range ls {
 				if o.sid == sid {
 					if err = m.txn(ctx, func(tx *kvTxn) error {
+						if changedInTx(tx) {
+							return nil
+						}
 						v := tx.get([]byte(k))
 						ls := unmarshalFlock(v)
 						delete(ls, o)
@@ -1688,6 +1713,9 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 			for o := range ls {
 				if o.sid == sid {
 					if err = m.txn(ctx, func(tx *kvTxn) error {
+						if changedInTx(tx) {
+							return nil
+						}
 						v := tx.get([]byte(k))
 						ls := unmarshalPlock(v)
 						delete(ls, o)
@@ -1711,6 +1739,11 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 
 	if keys, err := m.scanKeys(ctx, m.fmtKey("SS", sid)); err == nil {
 		for _, key := range keys {
+			if changed, cerr := sessionChanged(); cerr != nil {
+				return cerr
+			} else if changed {
+				return nil
+			}
 			inode := m.decodeInode(key[10:]) // "SS" + sid
 			if err = m.doDeleteSustainedInode(sid, inode); err != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, err)
@@ -1726,7 +1759,7 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	}
 	return m.txn(ctx, func(tx *kvTxn) error {
-		if cur := tx.get(m.sessionKey(sid)); !bytes.Equal(cur, initialSess) {
+		if changedInTx(tx) {
 			return nil
 		}
 		tx.delete(m.sessionKey(sid))
