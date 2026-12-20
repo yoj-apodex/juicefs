@@ -411,24 +411,55 @@ func TestStatsFlushIdempotentAfterAmbiguousCommit(t *testing.T) {
 }
 
 func TestStatsFlushAckKeysCleanedOnSessionClose(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sid  uint64
+	}{
+		{"recorded session", 42},
+		{"unrecorded session", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := DefaultConf()
+			_, km := newStatsFlushTestMeta(t, conf)
+			km.sid = tc.sid
+			ackSid := km.statsAckSid()
+			if ackSid == 0 {
+				t.Fatal("statsAckSid must not be zero")
+			}
+			spaceAck := km.statsAckKey(ackSid, usedSpace)
+			inodesAck := km.statsAckKey(ackSid, totalInodes)
+			if err := km.setValue(spaceAck, packCounter(1)); err != nil {
+				t.Fatalf("set space ack: %s", err)
+			}
+			if err := km.setValue(inodesAck, packCounter(2)); err != nil {
+				t.Fatalf("set inodes ack: %s", err)
+			}
+
+			if err := km.CloseSession(); err != nil {
+				t.Fatalf("close session: %s", err)
+			}
+			for _, key := range [][]byte{spaceAck, inodesAck} {
+				if v, err := km.get(key); err != nil || v != nil {
+					t.Fatalf("ack key %q after CloseSession = %v, err %v, want deleted", key, v, err)
+				}
+			}
+		})
+	}
+}
+
+func TestStatsFlushStaleCleanupKeepsAckKeys(t *testing.T) {
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
-	const sid = uint64(42)
+	const sid = uint64(77)
 	spaceAck := km.statsAckKey(sid, usedSpace)
-	inodesAck := km.statsAckKey(sid, totalInodes)
 	if err := km.setValue(spaceAck, packCounter(1)); err != nil {
 		t.Fatalf("set space ack: %s", err)
-	}
-	if err := km.setValue(inodesAck, packCounter(2)); err != nil {
-		t.Fatalf("set inodes ack: %s", err)
 	}
 
 	if err := km.doCleanStaleSession(sid); err != nil {
 		t.Fatalf("clean stale session: %s", err)
 	}
-	for _, key := range [][]byte{spaceAck, inodesAck} {
-		if v, err := km.get(key); err != nil || v != nil {
-			t.Fatalf("ack key %q after cleanup = %v, err %v, want deleted", key, v, err)
-		}
+	if v, err := km.get(spaceAck); err != nil || v == nil {
+		t.Fatalf("ack key after stale cleanup = %v, err %v, want preserved until CloseSession", v, err)
 	}
 }

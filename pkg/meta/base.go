@@ -1012,6 +1012,14 @@ func (m *baseMeta) CloseSession() error {
 		m.sessCtx.Cancel()
 	}
 	m.sessWG.Wait()
+	if cleaner, ok := m.en.(interface{ deleteStatsAck() error }); ok {
+		if cleanErr := cleaner.deleteStatsAck(); cleanErr != nil {
+			logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
+			if err == nil {
+				err = cleanErr
+			}
+		}
+	}
 	m.stopDeleteSliceTasks()
 	logger.Infof("close session %d: %v", m.sid, err)
 	return err

@@ -105,6 +105,7 @@ type kvMeta struct {
 	statsSpaceToken    int64
 	statsInodesPending int64
 	statsInodesToken   int64
+	statsLocalSid      uint64 // isolated ack-key namespace for record=false sessions
 }
 
 var _ Meta = (*kvMeta)(nil)
@@ -128,8 +129,9 @@ func newKVMeta(driver, addr string, conf *Config) (Meta, error) {
 	// TODO: ping server and check latency > Millisecond
 	// logger.Warnf("The latency to database is too high: %s", time.Since(start))
 	m := &kvMeta{
-		baseMeta: newBaseMeta(addr, conf),
-		client:   client,
+		baseMeta:      newBaseMeta(addr, conf),
+		client:        client,
+		statsLocalSid: uint64(newStatsFlushToken()),
 	}
 	m.en = m
 	return m, nil
@@ -659,10 +661,24 @@ func newStatsFlushToken() int64 {
 
 // statsAckKey records the token of the last counter delta a session applied.
 // It is written in the same transaction as the counter, so retrying an
-// ambiguous commit with the same token is idempotent. doCleanStaleSession
-// removes these keys when the session ends.
+// ambiguous commit with the same token is idempotent. It is removed by
+// deleteStatsAck after CloseSession stops the flush goroutine; stale-session
+// cleanup deliberately leaves it alone because a cleaned session may revive
+// through doRefreshSession while a pending retry is still in flight.
 func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
 	return m.fmtKey("XFL", name, sid)
+}
+
+func (m *kvMeta) statsAckSid() uint64 {
+	if m.sid > 0 {
+		return m.sid
+	}
+	return m.statsLocalSid
+}
+
+func (m *kvMeta) deleteStatsAck() error {
+	sid := m.statsAckSid()
+	return m.deleteKeys(m.statsAckKey(sid, usedSpace), m.statsAckKey(sid, totalInodes))
 }
 
 func (m *kvMeta) doFlushStats() {
@@ -814,19 +830,14 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
-	} else if !m.getFormat().ChangeLog {
-		keys := [][]byte{
-			m.sessionKey(sid), m.legacySessionKey(sid), m.sessionInfoKey(sid),
-			m.statsAckKey(sid, usedSpace), m.statsAckKey(sid, totalInodes),
-		}
-		return m.deleteKeys(keys...)
 	} else {
+		if !m.getFormat().ChangeLog {
+			return m.deleteKeys(m.sessionKey(sid), m.legacySessionKey(sid), m.sessionInfoKey(sid))
+		}
 		return m.txn(ctx, func(tx *kvTxn) error {
 			tx.delete(m.sessionKey(sid))
 			tx.delete(m.legacySessionKey(sid))
 			tx.delete(m.sessionInfoKey(sid))
-			tx.delete(m.statsAckKey(sid, usedSpace))
-			tx.delete(m.statsAckKey(sid, totalInodes))
 			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
 			return nil
 		})
@@ -1243,7 +1254,7 @@ func (m *kvMeta) incrCounterCtx(ctx Context, name string, value int64) (int64, e
 func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) (int64, error) {
 	var new int64
 	key := m.counterKey(name)
-	ackKey := m.statsAckKey(m.sid, name)
+	ackKey := m.statsAckKey(m.statsAckSid(), name)
 	ctx = ctx.WithValue(txMethodKey{}, "incrCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
 		if parseCounter(tx.get(ackKey)) == token {
