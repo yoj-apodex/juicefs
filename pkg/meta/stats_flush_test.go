@@ -3743,6 +3743,27 @@ func TestStatsFlushNewSessionPreservesReclaimMarker(t *testing.T) {
 	if err := km.doNewSession([]byte("{}"), false); err != nil {
 		t.Fatal(err)
 	}
+	marker, err := km.get(km.statsAckTombstoneKey(42))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mask, spaceToken, _, ok := parseStatsReclaim(marker)
+	if !ok || mask != 1 || spaceToken != token {
+		t.Fatalf("reclaim marker after doNewSession = %x ok=%v mask=%d token=%d", marker, ok, mask, spaceToken)
+	}
+	newTs, ok := parseTombstoneTime(marker)
+	if !ok || newTs <= ts {
+		t.Fatalf("reclaim marker timestamp was not refreshed: old=%d new=%d", ts, newTs)
+	}
+	if v, err := km.get(km.statsTombstoneExpiryKey(ts, 42)); err != nil || len(v) != 0 {
+		t.Fatalf("old XFE index after doNewSession = %v err=%v, want deleted", v, err)
+	}
+	if v, err := km.get(km.statsTombstoneExpiryKey(newTs, 42)); err != nil || len(v) == 0 {
+		t.Fatalf("new XFE index after doNewSession = %v err=%v, want present", v, err)
+	}
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := km.flushStatsCounter(Background(), time.Time{}, usedSpace, &km.newSpace, &km.usedSpace, &km.statsSpacePending, &km.statsSpaceToken); err != nil {
 		t.Fatal(err)
 	}
@@ -3752,6 +3773,43 @@ func TestStatsFlushNewSessionPreservesReclaimMarker(t *testing.T) {
 	}
 	if got := parseCounter(v); got != 105 {
 		t.Fatalf("reclaimed token was applied twice after doNewSession dropped marker: got %d want 105", got)
+	}
+}
+
+func TestStatsFlushExpiredReclaimMarkerRenewedWhileLive(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(43)
+	oldTs := time.Now().Add(-48 * time.Hour).Unix()
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(sid), km.packInt64(time.Now().Add(time.Hour).Unix()))
+		tx.set(km.sessionInfoKey(sid), []byte("info"))
+		tx.set(km.statsAckTombstoneKey(sid), packStatsReclaim(oldTs, 3, 77, 88))
+		tx.set(km.statsTombstoneExpiryKey(oldTs, sid), []byte{1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := km.get(km.statsAckTombstoneKey(sid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mask, spaceToken, inodesToken, ok := parseStatsReclaim(marker)
+	if !ok || mask != 3 || spaceToken != 77 || inodesToken != 88 {
+		t.Fatalf("live reclaim marker after cleanup = %x ok=%v mask=%d tokens=%d/%d", marker, ok, mask, spaceToken, inodesToken)
+	}
+	newTs, ok := parseTombstoneTime(marker)
+	if !ok || newTs <= oldTs {
+		t.Fatalf("live reclaim marker expiry was not renewed: old=%d new=%d", oldTs, newTs)
+	}
+	if v, err := km.get(km.statsTombstoneExpiryKey(oldTs, sid)); err != nil || len(v) != 0 {
+		t.Fatalf("old XFE index after cleanup = %v err=%v, want deleted", v, err)
+	}
+	if v, err := km.get(km.statsTombstoneExpiryKey(newTs, sid)); err != nil || len(v) == 0 {
+		t.Fatalf("new XFE index after cleanup = %v err=%v, want present", v, err)
 	}
 }
 
@@ -3776,21 +3834,20 @@ func TestStatsFlushStaleCleanupSustainedReadsBounded(t *testing.T) {
 		tx.set(km.sessionInfoKey(sid), []byte("info"))
 		for i := 0; i < n; i++ {
 			ino := Ino(7000 + i)
-			tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 4096, Nlink: 1}))
+			// Length 0 avoids spawning async file-data deletions (which read
+			// km.client concurrently) while still exercising sustained cleanup.
+			tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1}))
 			tx.set(km.sustainedKey(sid, ino), []byte{1})
 		}
 		return nil
 	}, 0); err != nil {
 		t.Fatalf("seed: %s", err)
 	}
-	base := km.client
-	client := &countingSimpleClient{tkvClient: base}
+	client := &countingSimpleClient{tkvClient: km.client}
 	km.client = client
 	if err := km.doCleanStaleSession(sid); err != nil {
-		km.client = base
 		t.Fatalf("doCleanStaleSession: %s", err)
 	}
-	km.client = base
 	if got := client.simple.Load(); got > 2 {
 		t.Fatalf("stale cleanup simpleTxn reads = %d for %d sustained inodes, want <=2", got, n)
 	}
@@ -3803,4 +3860,67 @@ func TestStatsFlushStaleCleanupSustainedReadsBounded(t *testing.T) {
 			t.Fatalf("sustained key %d not deleted: v=%v err=%v", ino, v, err)
 		}
 	}
+}
+
+func TestStatsFlushCloseKeepsSustainedSliceCleanup(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 200 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	conf := DefaultConf()
+	conf.Sid = 79
+	conf.MaxDeletes = 1
+	conf.NoBGJob = true
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.msgCallbacks = &msgCallbacks{callbacks: make(map[uint32]MsgCallback)}
+	first := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	km.OnMsg(DeleteSlice, func(...interface{}) error {
+		once.Do(func() { close(first) })
+		<-release
+		return nil
+	})
+	if err := km.NewSession(true); err != nil {
+		t.Fatalf("NewSession: %s", err)
+	}
+	// Occupy the single worker and fill its buffered queue.
+	km.deleteSlice(1, 1)
+	select {
+	case <-first:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("worker did not start")
+	}
+	for len(km.dslices) < cap(km.dslices) {
+		km.dslices <- Slice{Id: 2, Size: 1}
+	}
+
+	const ino Ino = 424244
+	const sliceID uint64 = 1234569
+	const sliceSize uint32 = 4096
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 4096, Nlink: 1}))
+		tx.set(km.sustainedKey(km.sid, ino), []byte{1})
+		tx.set(km.chunkKey(ino, 0), marshalSlice(0, sliceID, sliceSize, 0, sliceSize))
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %s", err)
+	}
+	if err := km.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %s", err)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if v, _ := km.get(km.sliceKey(sliceID, sliceSize)); len(v) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			v, _ := km.get(km.sliceKey(sliceID, sliceSize))
+			t.Fatalf("slice key survived CloseSession: refs=%d raw=%x", parseCounter(v), v)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	km.dSliceWG.WaitBefore(time.Now().Add(5*time.Second), "test drain")
 }

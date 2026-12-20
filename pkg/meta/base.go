@@ -3304,16 +3304,20 @@ func (m *baseMeta) deleteSlice(id uint64, size uint32) {
 		return
 	}
 	ctx := m.getSessCtx()
-	if ctx == nil {
+	if ctx == nil || ctx.Canceled() {
 		m.dSliceMu.Unlock()
 		m.deleteSlice_(id, size)
 		return
 	}
 	select {
-	case <-ctx.Done():
 	case m.dslices <- Slice{Id: id, Size: size}:
+		m.dSliceMu.Unlock()
+	case <-ctx.Done():
+		// During shutdown the queue may be full or draining past the budget:
+		// delete synchronously instead of dropping the slice metadata.
+		m.dSliceMu.Unlock()
+		m.deleteSlice_(id, size)
 	}
-	m.dSliceMu.Unlock()
 }
 
 func (m *baseMeta) toTrash(parent Ino) bool {

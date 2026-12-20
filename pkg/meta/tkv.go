@@ -1288,6 +1288,17 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 				tx.set(mt.tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
 				tx.delete(mt.xfe)
 				tx.set(m.statsTombstoneExpiryKey(now, mt.sid), []byte{1})
+			} else if len(sessVal) > 0 {
+				// Expired reclaim marker for a live session: renew its grace
+				// period and keep the already-applied tokens.
+				if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tombVal); ok {
+					tx.delete(mt.xfe)
+					tx.set(mt.tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
+					tx.set(m.statsTombstoneExpiryKey(now, mt.sid), []byte{1})
+				} else {
+					tx.delete(mt.tomb)
+					tx.delete(mt.xfe)
+				}
 			} else {
 				// Expired reclaim marker.
 				tx.delete(mt.tomb)
@@ -1555,7 +1566,16 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 		// so a pending retry from a reused Meta is not applied twice.
 		tomb := m.statsAckTombstoneKey(m.sid)
 		tombRaw := tx.get(tomb)
-		if _, _, _, _, reclaim := parseStatsReclaim(tombRaw); !reclaim {
+		if _, mask, spaceToken, inodesToken, reclaim := parseStatsReclaim(tombRaw); reclaim {
+			// Refresh the marker expiry so cleanup cannot drop the reclaimed
+			// tokens before a pending retry is resolved.
+			if ts, ok := parseTombstoneTime(tombRaw); ok {
+				tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
+			}
+			now := statsNow().Unix()
+			tx.set(tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
+			tx.set(m.statsTombstoneExpiryKey(now, m.sid), []byte{1})
+		} else {
 			if ts, ok := parseTombstoneTime(tombRaw); ok {
 				tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
 			}
