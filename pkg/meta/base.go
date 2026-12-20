@@ -1075,7 +1075,7 @@ func (m *baseMeta) CloseSession() error {
 			}
 		}
 	}
-	m.sessWG.Wait()
+	waitGroupBefore(&m.sessWG, deadline, "wait for session workers")
 	if !m.conf.ReadOnly {
 		if cleaner, ok := m.en.(interface{ deleteStatsAck(time.Time) error }); ok {
 			if cleanErr := cleaner.deleteStatsAck(deadline); cleanErr != nil {
@@ -1101,6 +1101,32 @@ func (m *baseMeta) flushSessionBefore(deadline time.Time) error {
 	m.runBoundedStep(deadline, "flush quotas", m.doFlushQuotas)
 	logger.Infof("flush session %d:", m.sid)
 	return err
+}
+
+// waitGroupBefore waits for wg until deadline. Session workers may be stuck
+// inside an engine call that ignores shutdown, so umount must not wait forever.
+func waitGroupBefore(wg *sync.WaitGroup, deadline time.Time, name string) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if deadline.IsZero() {
+		<-done
+		return
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		logger.Warnf("Skip %s: shutdown budget exhausted", name)
+		return
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warnf("%s exceeded shutdown budget", name)
+	}
 }
 
 // runBoundedStep runs fn in a goroutine and waits for it until deadline.

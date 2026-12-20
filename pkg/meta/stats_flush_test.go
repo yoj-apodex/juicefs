@@ -1592,6 +1592,69 @@ func TestStatsFlushCloseBoundedDirStatAndCleanup(t *testing.T) {
 	})
 }
 
+type blockingBackgroundFlushEngine struct {
+	engine
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *blockingBackgroundFlushEngine) doFlushStats()                    {}
+func (e *blockingBackgroundFlushEngine) getCounter(string) (int64, error) { return 0, nil }
+func (e *blockingBackgroundFlushEngine) doUpdateDirStat(Context, map[Ino]dirStat) error {
+	e.once.Do(func() { close(e.started) })
+	<-e.release
+	return nil
+}
+func (e *blockingBackgroundFlushEngine) doFlushQuotas(Context, []*iQuota) error { return nil }
+func (e *blockingBackgroundFlushEngine) doCleanStaleSession(uint64) error       { return nil }
+
+func TestStatsFlushCloseBoundedWhenBackgroundFlushStuck(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 150 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	eng := &blockingBackgroundFlushEngine{started: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	b.conf.DirStatFlushPeriod = 10 * time.Millisecond
+	b.setFormat(&Format{DirStats: true})
+	b.dirStats = map[Ino]dirStat{1: {}}
+
+	ctx := Background()
+	b.sessCtx = ctx
+	b.sessWG.Add(1)
+	bgDone := make(chan struct{})
+	go func() {
+		defer close(bgDone)
+		b.flushDirStat(ctx)
+	}()
+	defer func() {
+		close(eng.release)
+		<-bgDone
+	}()
+	select {
+	case <-eng.started:
+	case <-time.After(time.Second):
+		t.Fatal("background dir stat flush did not start")
+	}
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- b.CloseSession() }()
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("CloseSession = %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("CloseSession took %s with 150ms budget", elapsed)
+		}
+	case <-time.After(700 * time.Millisecond):
+		t.Fatal("CloseSession blocked in sessWG.Wait past shutdown budget")
+	}
+}
+
 func TestStatsFlushCleanupAckBatch(t *testing.T) {
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
