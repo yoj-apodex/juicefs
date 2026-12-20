@@ -3672,3 +3672,86 @@ func TestStatsFlushStaleCleanupPreservesReclaimMarker(t *testing.T) {
 		t.Fatalf("counter after CloseSession = %d err=%v, want 4096 (no double count)", v, err)
 	}
 }
+
+func TestStatsFlushCloseTimeoutDoesNotBlockLoadQuotas(t *testing.T) {
+	oldBudget := statsFlushShutdownBudget
+	statsFlushShutdownBudget = 80 * time.Millisecond
+	t.Cleanup(func() { statsFlushShutdownBudget = oldBudget })
+
+	eng := &blockingQuotaEngine{entered: make(chan struct{}), release: make(chan struct{})}
+	b := newFakeFlushBase(eng)
+	b.setFormat(&Format{DirStats: true})
+	b.dirQuotas = map[uint64]*Quota{1: {newSpace: 1}}
+	done := make(chan error, 1)
+	go func() { done <- b.CloseSession() }()
+	select {
+	case <-eng.entered:
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("quota flush did not start")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			close(eng.release)
+			t.Fatalf("CloseSession: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(eng.release)
+		t.Fatal("CloseSession did not return within budget")
+	}
+	loadDone := make(chan struct{})
+	go func() {
+		b.loadQuotas()
+		close(loadDone)
+	}()
+	select {
+	case <-loadDone:
+	case <-time.After(500 * time.Millisecond):
+		close(eng.release)
+		t.Fatal("loadQuotas blocked on abandoned quota flush")
+	}
+	close(eng.release)
+	// Wait for the abandoned quota flush to release the lock.
+	deadline := time.Now().Add(time.Second)
+	for !b.quotasFlushLock.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("abandoned quota flush did not release lock")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.quotasFlushLock.Unlock()
+}
+
+func TestStatsFlushNewSessionPreservesReclaimMarker(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 42
+	km.localStatsSession.Store(false)
+	const token int64 = 77
+	if err := km.setValue(km.counterKey(usedSpace), packCounter(105)); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now().Add(-48 * time.Hour).Unix()
+	if err := km.setValue(km.statsAckTombstoneKey(42), packStatsReclaim(ts, 1, token, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.setValue(km.statsTombstoneExpiryKey(ts, 42), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	km.statsSpacePending = 5
+	km.statsSpaceToken = token
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := km.flushStatsCounter(Background(), time.Time{}, usedSpace, &km.newSpace, &km.usedSpace, &km.statsSpacePending, &km.statsSpaceToken); err != nil {
+		t.Fatal(err)
+	}
+	v, err := km.get(km.counterKey(usedSpace))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseCounter(v); got != 105 {
+		t.Fatalf("reclaimed token was applied twice after doNewSession dropped marker: got %d want 105", got)
+	}
+}

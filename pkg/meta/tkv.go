@@ -1551,11 +1551,16 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 		tx.set(m.sessionInfoKey(m.sid), sinfo)
 		// A restarted mount may reuse its sid via _JFS_META_SID; drop any
 		// stale tombstone so it cannot later reclaim this live session's ack.
+		// Keep a reclaim marker: it holds tokens already applied to counters
+		// so a pending retry from a reused Meta is not applied twice.
 		tomb := m.statsAckTombstoneKey(m.sid)
-		if ts, ok := parseTombstoneTime(tx.get(tomb)); ok {
-			tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
+		tombRaw := tx.get(tomb)
+		if _, _, _, _, reclaim := parseStatsReclaim(tombRaw); !reclaim {
+			if ts, ok := parseTombstoneTime(tombRaw); ok {
+				tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
+			}
+			tx.delete(tomb)
 		}
-		tx.delete(tomb)
 		if changeLog {
 			m.genLog(tx, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, m.expireTime(), logEncode(sinfo))
 		}

@@ -475,7 +475,13 @@ func (m *baseMeta) loadQuotas() {
 	if !format.DirStats && !format.UserGroupQuota {
 		return
 	}
-	m.quotasFlushLock.Lock()
+	// Never block lifecycle work (NewSession, refresh) behind a quota flush
+	// that may be stuck past the shutdown budget: skip this reload and try
+	// again on the next cycle.
+	if !m.quotasFlushLock.TryLock() {
+		logger.Debugf("Skip loading quotas: quota flush in progress")
+		return
+	}
 	defer m.quotasFlushLock.Unlock()
 
 	dirQuotas, userQuotas, groupQuotas, err := m.en.doLoadQuotas(Background())
