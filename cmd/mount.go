@@ -95,7 +95,7 @@ func parseStatsFlushPeriod(s string) time.Duration {
 	}
 	if digits > 0 {
 		v, err := strconv.ParseFloat(s[:i], 64)
-		if err == nil {
+		if err == nil || math.IsInf(v, 0) {
 			rest := strings.TrimSpace(s[i:])
 			switch rest {
 			case "":

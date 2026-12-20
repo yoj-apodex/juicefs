@@ -178,6 +178,11 @@ func TestParseStatsFlushPeriodOverflow(t *testing.T) {
 		{"2m", 2 * time.Minute},
 		{"2h30m", 150 * time.Minute},
 		{"1d2h", 24 * time.Hour},
+		{"1e309", 24 * time.Hour},
+		{"1e309s", 24 * time.Hour},
+		{"1e400s", 24 * time.Hour},
+		{"-1s", 0},
+		{"-1e400s", 0},
 		{"abc", 0},
 		{"0", 0},
 	}

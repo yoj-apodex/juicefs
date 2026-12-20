@@ -3226,9 +3226,83 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 }
 
 func (m *dbMeta) doCleanStaleSession(sid uint64) error {
+	return m.doCleanStaleSessionInternal(sid, m.sessionEpoch.Load(), nil, sid == m.sid)
+}
+
+func (m *dbMeta) doCleanStaleSessionEpoch(sid uint64, epoch uint64) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, nil, false)
+}
+
+func (m *dbMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandoned *atomic.Bool) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, abandoned, true)
+}
+
+func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned *atomic.Bool, selfClean bool) error {
+	epochOK := func() bool {
+		if m.sessionEpoch.Load() != epoch {
+			return false
+		}
+		return abandoned == nil || !abandoned.Load()
+	}
+	if !epochOK() {
+		return nil
+	}
+	var initialSession session2
+	var hasInitial bool
+	if err := m.simpleTxn(Background(), func(ses *xorm.Session) error {
+		hasInitial = false
+		initialSession = session2{}
+		cur := session2{Sid: sid}
+		ok, err := ses.Get(&cur)
+		if err != nil {
+			return err
+		}
+		if ok {
+			initialSession = cur
+			hasInitial = true
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("read session %d: %s", sid, err)
+	}
+	if (!selfClean || sid != m.sid) && hasInitial && initialSession.Expire > time.Now().Unix() {
+		return nil
+	}
+	if selfClean && sid == m.sid && hasInitial && len(initialSession.Info) > 0 {
+		if own, ok := m.sessionJSON.Load().([]byte); ok && len(own) > 0 && !bytes.Equal(initialSession.Info, own) {
+			return nil
+		}
+	}
+	sessionChangedInTx := func(s *xorm.Session, forUpdate bool) (bool, error) {
+		if !epochOK() {
+			return true, nil
+		}
+		q := s
+		if forUpdate {
+			q = s.ForUpdate()
+		}
+		cur := session2{Sid: sid}
+		ok, err := q.Get(&cur)
+		if err != nil {
+			return false, err
+		}
+		if ok != hasInitial {
+			return true, nil
+		}
+		if ok && (cur.Expire != initialSession.Expire || !bytes.Equal(cur.Info, initialSession.Info)) {
+			return true, nil
+		}
+		return false, nil
+	}
 	var fail bool
 	// release locks
+	var changed bool
 	err := m.txn(func(s *xorm.Session) error {
+		changed = false
+		if c, err := sessionChangedInTx(s, true); err != nil || c {
+			changed = c
+			return err
+		}
 		if _, err := s.Delete(flock{Sid: sid}); err != nil {
 			return err
 		}
@@ -3237,6 +3311,9 @@ func (m *dbMeta) doCleanStaleSession(sid uint64) error {
 		}
 		return nil
 	})
+	if changed {
+		return nil
+	}
 	if err != nil {
 		logger.Warnf("Delete flock/plock with sid %d: %s", sid, err)
 		fail = true
@@ -3252,17 +3329,31 @@ func (m *dbMeta) doCleanStaleSession(sid uint64) error {
 		fail = true
 	} else {
 		for _, su := range sus {
-			if err = m.doDeleteSustainedInode(sid, su.Inode); err != nil {
+			if !epochOK() {
+				return nil
+			}
+			changed, err = m.doDeleteSustainedInodeIf(sid, su.Inode, func(s *xorm.Session) (bool, error) {
+				return sessionChangedInTx(s, true)
+			})
+			if err != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", su.Inode, sid, err)
 				fail = true
+			} else if changed {
+				return nil
 			}
 		}
 	}
 
+	if !epochOK() {
+		return nil
+	}
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	} else {
 		return m.txn(func(s *xorm.Session) error {
+			if c, err := sessionChangedInTx(s, true); err != nil || c {
+				return err
+			}
 			var deleted bool
 			if n, err := s.Delete(&session2{Sid: sid}); err != nil {
 				return err
@@ -3371,10 +3462,24 @@ func (m *dbMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, len
 }
 
 func (m *dbMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
+	_, err := m.doDeleteSustainedInodeIf(sid, inode, nil)
+	return err
+}
+
+func (m *dbMeta) doDeleteSustainedInodeIf(sid uint64, inode Ino, guard func(*xorm.Session) (bool, error)) (bool, error) {
 	var n = node{Inode: inode}
 	var newSpace int64
+	var changed bool
 	err := m.txn(func(s *xorm.Session) error {
+		changed = false
 		newSpace = 0
+		if guard != nil {
+			c, err := guard(s)
+			if err != nil || c {
+				changed = c
+				return err
+			}
+		}
 		n = node{Inode: inode}
 		ok, err := s.ForUpdate().Get(&n)
 		if err != nil {
@@ -3402,7 +3507,7 @@ func (m *dbMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
 		m.tryDeleteFileData(inode, n.Length, false)
 		m.updateUserGroupStat(Background(), n.Uid, n.Gid, newSpace, -1)
 	}
-	return err
+	return changed, err
 }
 
 func (m *dbMeta) doRead(ctx Context, inode Ino, indx uint32) ([]*slice, syscall.Errno) {

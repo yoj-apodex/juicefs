@@ -21,10 +21,13 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"xorm.io/xorm"
 	xormlog "xorm.io/xorm/log"
 )
 
@@ -427,4 +430,96 @@ func TestGetCustomConfig(t *testing.T) {
 		t.Fatalf("getCustomConfig error: expect found but not")
 	}
 
+}
+
+var _ interface {
+	doCleanStaleSessionEpoch(uint64, uint64) error
+	doCleanStaleSessionAbandon(uint64, uint64, *atomic.Bool) error
+} = (*dbMeta)(nil)
+
+var _ interface {
+	doCleanStaleSessionEpoch(uint64, uint64) error
+	doCleanStaleSessionAbandon(uint64, uint64, *atomic.Bool) error
+} = (*redisMeta)(nil)
+
+func TestSQLCleanupEpochAndAbandonedGuards(t *testing.T) {
+	mc, err := newSQLMeta("sqlite3", filepath.Join(t.TempDir(), "jfs-cleanup-guard.db"), testConfig())
+	if err != nil {
+		t.Fatalf("newSQLMeta: %s", err)
+	}
+	m := mc.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if err := m.doInit(&Format{Name: "test"}, true); err != nil {
+		t.Fatalf("doInit: %s", err)
+	}
+	const sid = uint64(66)
+	m.sid = sid
+	m.localStatsSession.Store(false)
+	if err := m.doNewSession([]byte(`{"local":true}`), false); err != nil {
+		t.Fatalf("doNewSession: %s", err)
+	}
+	if err := m.txn(func(s *xorm.Session) error {
+		_, err := s.Cols("expire").Update(&session2{Sid: sid, Expire: time.Now().Add(-time.Hour).Unix()}, &session2{Sid: sid})
+		return err
+	}); err != nil {
+		t.Fatalf("expire session: %s", err)
+	}
+	countSession := func() int64 {
+		t.Helper()
+		var rows []session2
+		if err := m.simpleTxn(Background(), func(s *xorm.Session) error {
+			return s.Where("sid=?", sid).Find(&rows)
+		}); err != nil {
+			t.Fatalf("query session: %s", err)
+		}
+		return int64(len(rows))
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("seeded session rows = %d, want 1", n)
+	}
+
+	staleEpoch := m.sessionEpoch.Load()
+	m.sessionEpoch.Add(1)
+	if err := m.doCleanStaleSessionEpoch(sid, staleEpoch); err != nil {
+		t.Fatalf("stale epoch cleanup: %s", err)
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("stale epoch cleanup deleted reused session: rows=%d", n)
+	}
+
+	var abandoned atomic.Bool
+	abandoned.Store(true)
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), &abandoned); err != nil {
+		t.Fatalf("abandoned cleanup: %s", err)
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("abandoned cleanup deleted reused session: rows=%d", n)
+	}
+
+	m.sessionJSON.Store([]byte(`{"local":true}`))
+	if err := m.txn(func(s *xorm.Session) error {
+		_, err := s.Cols("info").Update(&session2{Sid: sid, Info: []byte(`{"remote":true}`)}, &session2{Sid: sid})
+		return err
+	}); err != nil {
+		t.Fatalf("update session info: %s", err)
+	}
+	if err := m.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("mismatched identity cleanup: %s", err)
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("cleanup deleted session with different info: rows=%d", n)
+	}
+	if err := m.txn(func(s *xorm.Session) error {
+		_, err := s.Cols("info").Update(&session2{Sid: sid, Info: []byte(`{"local":true}`)}, &session2{Sid: sid})
+		return err
+	}); err != nil {
+		t.Fatalf("restore session info: %s", err)
+	}
+
+	if err := m.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("current cleanup: %s", err)
+	}
+	if n := countSession(); n != 0 {
+		t.Fatalf("current cleanup left %d session rows, want 0", n)
+	}
 }

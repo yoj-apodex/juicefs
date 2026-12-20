@@ -248,8 +248,8 @@ All keys:
   XFCssssssss        stats ack tombstone / reclaim marker
   XFEttttttttssssssss stats tombstone expiry index
   XFK...             stats ack cleanup cursor / cleanup lease
-  XFLssssssss...     recorded-session stats ack key
-  XFMssssssss...     local (record=false) session stats ack key
+  XFL<name><sid>     recorded-session stats ack key
+  XFM<name><sid>     local (record=false) session stats ack key
 */
 
 func (m *kvMeta) inodeKey(inode Ino) []byte {
@@ -1684,6 +1684,9 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 	if err != nil {
 		return fmt.Errorf("new session: %s", err)
 	}
+	if sinfo != nil {
+		m.sessionJSON.Store(append([]byte(nil), sinfo...))
+	}
 	return nil
 }
 
@@ -1809,14 +1812,18 @@ func (m *kvMeta) getKeysRetry(keys ...[]byte) ([][]byte, error) {
 }
 
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
-	return m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil)
+	return m.doCleanStaleSessionInternal(sid, m.sessionEpoch.Load(), nil, true)
 }
 
 func (m *kvMeta) doCleanStaleSessionEpoch(sid uint64, epoch uint64) error {
-	return m.doCleanStaleSessionAbandon(sid, epoch, nil)
+	return m.doCleanStaleSessionInternal(sid, epoch, nil, false)
 }
 
 func (m *kvMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandoned *atomic.Bool) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, abandoned, true)
+}
+
+func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned *atomic.Bool, selfClean bool) error {
 	var fail bool
 	epochOK := func() bool {
 		if m.sessionEpoch.Load() != epoch {
@@ -1838,10 +1845,17 @@ func (m *kvMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandoned 
 		return nil
 	}
 	initialSess, initialInfo := vals[0], vals[1]
-	if sid != m.sid && len(initialSess) > 0 && (len(initialSess) != 8 || m.parseInt64(initialSess) > time.Now().Unix()) {
+	if (!selfClean || sid != m.sid) && len(initialSess) > 0 && (len(initialSess) != 8 || m.parseInt64(initialSess) > time.Now().Unix()) {
 		// Refreshed, reused or unknown-format before cleanup started; the
 		// snapshot is not a stale session and must be left alone.
 		return nil
+	}
+	if selfClean && sid == m.sid && len(initialSess) > 0 && len(initialInfo) > 0 {
+		// A remote mount may have reused this sid before cleanup took its
+		// snapshot; only clean a session that still carries our session info.
+		if own, ok := m.sessionJSON.Load().([]byte); ok && len(own) > 0 && !bytes.Equal(initialInfo, own) {
+			return nil
+		}
 	}
 	sessionChangedInTx := func(tx *kvTxn, touch bool) bool {
 		if !epochOK() {
