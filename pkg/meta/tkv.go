@@ -745,6 +745,34 @@ func packStatsReclaim(ts int64, mask int, spaceToken, inodesToken int64) []byte 
 	return b
 }
 
+func (m *kvMeta) statsTombstoneExpiryKey(ts int64, sid uint64) []byte {
+	return m.fmtKey("XFE", uint64(ts), sid)
+}
+
+func parseStatsTombstoneExpiryKey(key []byte) (ts int64, sid uint64, ok bool) {
+	if len(key) != 19 { // "XFE" + 8-byte ts + 8-byte sid
+		return 0, 0, false
+	}
+	return int64(binary.BigEndian.Uint64(key[3:11])), binary.BigEndian.Uint64(key[11:19]), true
+}
+
+func parseTombstoneTime(raw []byte) (int64, bool) {
+	if len(raw) == 8 {
+		return int64(binary.BigEndian.Uint64(raw)), true
+	}
+	if ts, _, _, _, ok := parseStatsReclaim(raw); ok {
+		return ts, true
+	}
+	return 0, false
+}
+
+func statsTombstoneExpiryEnd(cutoff int64) []byte {
+	b := make([]byte, 11)
+	copy(b, "XFE")
+	binary.BigEndian.PutUint64(b[3:], uint64(cutoff)+1)
+	return b
+}
+
 func parseStatsReclaim(v []byte) (ts int64, mask int, spaceToken, inodesToken int64, ok bool) {
 	if len(v) != statsReclaimSize || v[0] != statsReclaimMagic {
 		return 0, 0, 0, 0, false
@@ -787,9 +815,13 @@ func (m *kvMeta) deleteStatsAck(deadline time.Time) error {
 	ctx := WrapWithTimeout(Background().WithValue(txMaxRetryKey{}, statsFlushRetries), timeout)
 	defer ctx.Cancel()
 	return m.txn(ctx, func(tx *kvTxn) error {
+		tomb := m.statsAckTombstoneKey(sid)
+		if ts, ok := parseTombstoneTime(tx.get(tomb)); ok {
+			tx.delete(m.statsTombstoneExpiryKey(ts, sid))
+		}
 		tx.delete(m.statsAckKey(sid, usedSpace))
 		tx.delete(m.statsAckKey(sid, totalInodes))
-		tx.delete(m.statsAckTombstoneKey(sid))
+		tx.delete(tomb)
 		return nil
 	})
 }
@@ -799,8 +831,9 @@ func (m *kvMeta) deleteStatsAck(deadline time.Time) error {
 var statsAckStaleGrace = 24 * time.Hour
 
 const (
-	statsAckCleanupBatch       = 16 // keep each txn under etcd's 128-op limit
+	statsAckCleanupBatch       = 12 // keep each txn under etcd's 128-op limit
 	statsAckCleanupVisitBudget = 512
+	statsAckExpiredVisitBudget = 4096
 	statsAckOrphanVisitBudget  = 128
 )
 
@@ -816,15 +849,13 @@ func cursorAfter(key []byte) []byte {
 	return nil
 }
 
-// scanBounded visits at most visitLimit keys starting at start (or prefix when
-// start is empty), collects up to matchLimit keys accepted by filter, and
-// returns the cursor for the next call. A nil cursor means the prefix end was
-// reached.
-func (m *kvMeta) scanBounded(ctx context.Context, prefix, start []byte, visitLimit, matchLimit int, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
+// scanBoundedRange visits at most visitLimit keys in [start, end), collects up
+// to matchLimit keys accepted by filter, and returns the cursor for the next
+// call. A nil cursor means the range end was reached.
+func (m *kvMeta) scanBoundedRange(ctx context.Context, prefix, end, start []byte, visitLimit, matchLimit int, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
 	if len(start) == 0 {
 		start = prefix
 	}
-	end := nextKey(prefix)
 	values := make(map[string][]byte)
 	var last []byte
 	more := false
@@ -853,6 +884,14 @@ func (m *kvMeta) scanBounded(ctx context.Context, prefix, start []byte, visitLim
 		return values, nil, visited, nil
 	}
 	return values, cursorAfter(last), visited, nil
+}
+
+// scanBounded visits at most visitLimit keys starting at start (or prefix when
+// start is empty), collects up to matchLimit keys accepted by filter, and
+// returns the cursor for the next call. A nil cursor means the prefix end was
+// reached.
+func (m *kvMeta) scanBounded(ctx context.Context, prefix, start []byte, visitLimit, matchLimit int, filter func(k, v []byte) bool) (map[string][]byte, []byte, int, error) {
+	return m.scanBoundedRange(ctx, prefix, nextKey(prefix), start, visitLimit, matchLimit, filter)
 }
 
 func (m *kvMeta) statsCursorKey(name string) []byte {
@@ -909,76 +948,83 @@ func (m *kvMeta) cleanupStatsAck() error {
 }
 
 func (m *kvMeta) cleanupStatsAckTombstones(cutoff, now int64) error {
-	prefix := m.fmtKey("XFC")
-	loaded := m.loadStatsCursor("XFC", prefix)
-	cursor := loaded
-	defer func() {
-		if !bytes.Equal(loaded, cursor) {
-			m.saveStatsCursor("XFC", cursor)
-		}
-	}()
+	// XFE indexes tombstones by timestamp so expired entries always sort
+	// first; no cursor is needed and churn cannot starve older entries.
+	prefix := m.fmtKey("XFE")
+	end := statsTombstoneExpiryEnd(cutoff)
+	var cursor []byte
 	spent := 0
-	for spent < statsAckCleanupVisitBudget {
-		vals, next, visited, err := m.scanBounded(Background(), prefix, cursor, statsAckCleanupVisitBudget-spent, statsAckCleanupBatch, func(k, v []byte) bool {
-			if len(v) == 8 {
-				return m.parseInt64(v) <= cutoff
-			}
-			ts, _, _, _, ok := parseStatsReclaim(v)
-			return ok && ts <= cutoff
+	for spent < statsAckExpiredVisitBudget {
+		vals, next, visited, err := m.scanBoundedRange(Background(), prefix, end, cursor, statsAckExpiredVisitBudget-spent, statsAckCleanupBatch, func(k, v []byte) bool {
+			_, _, ok := parseStatsTombstoneExpiryKey(k)
+			return ok
 		})
 		if err != nil {
 			return err
 		}
 		spent += visited
-		if len(vals) > 0 {
-			err = m.txn(Background(), func(tx *kvTxn) error {
-				for k := range vals {
-					key := []byte(k)
-					if len(key) != 11 { // "XFC" + 8-byte sid
+		if len(vals) == 0 || visited == 0 {
+			break
+		}
+		err = m.txn(Background(), func(tx *kvTxn) error {
+			for k := range vals {
+				xfeKey := []byte(k)
+				ts, sid, ok := parseStatsTombstoneExpiryKey(xfeKey)
+				if !ok {
+					continue
+				}
+				if tx.get(xfeKey) == nil {
+					continue
+				}
+				tombKey := m.statsAckTombstoneKey(sid)
+				raw := tx.get(tombKey)
+				if len(raw) == 0 {
+					tx.delete(xfeKey)
+					continue
+				}
+				rawTs, ok := parseTombstoneTime(raw)
+				if !ok || rawTs != ts {
+					// Stale index entry from an overwritten tombstone.
+					tx.delete(xfeKey)
+					continue
+				}
+				if len(raw) == 8 {
+					if tx.get(m.sessionKey(sid)) != nil {
+						// The session is live again: keep its ack keys and
+						// drop the stale tombstone.
+						tx.delete(tombKey)
+						tx.delete(xfeKey)
 						continue
 					}
-					raw := tx.get(key)
-					if len(raw) == 8 {
-						val := m.parseInt64(raw)
-						if val > cutoff {
-							continue
-						}
-						sid := binary.BigEndian.Uint64(key[3:])
-						if tx.get(m.sessionKey(sid)) != nil {
-							// The session is live again: keep its ack keys and
-							// drop the stale tombstone.
-							tx.delete(key)
-							continue
-						}
-						mask := 0
-						var spaceToken, inodesToken int64
-						if ack := tx.get(m.statsAckKey(sid, usedSpace)); len(ack) >= 8 {
-							mask |= 1
-							spaceToken = parseStatsAckToken(ack)
-						}
-						if ack := tx.get(m.statsAckKey(sid, totalInodes)); len(ack) >= 8 {
-							mask |= 2
-							inodesToken = parseStatsAckToken(ack)
-						}
-						tx.delete(m.statsAckKey(sid, usedSpace))
-						tx.delete(m.statsAckKey(sid, totalInodes))
-						// Retain the reclaimed tokens for another grace period
-						// so revival can distinguish applied vs unapplied pending.
-						tx.set(key, packStatsReclaim(now, mask, spaceToken, inodesToken))
-					} else if ts, _, _, _, ok := parseStatsReclaim(raw); ok {
-						if ts <= cutoff {
-							tx.delete(key)
-						}
+					mask := 0
+					var spaceToken, inodesToken int64
+					if ack := tx.get(m.statsAckKey(sid, usedSpace)); len(ack) >= 8 {
+						mask |= 1
+						spaceToken = parseStatsAckToken(ack)
 					}
+					if ack := tx.get(m.statsAckKey(sid, totalInodes)); len(ack) >= 8 {
+						mask |= 2
+						inodesToken = parseStatsAckToken(ack)
+					}
+					tx.delete(m.statsAckKey(sid, usedSpace))
+					tx.delete(m.statsAckKey(sid, totalInodes))
+					// Retain the reclaimed tokens for another grace period
+					// so revival can distinguish applied vs unapplied pending.
+					tx.set(tombKey, packStatsReclaim(now, mask, spaceToken, inodesToken))
+					tx.delete(xfeKey)
+					tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
+				} else {
+					// Expired reclaim marker.
+					tx.delete(tombKey)
+					tx.delete(xfeKey)
 				}
-				return nil
-			})
-			if err != nil {
-				return err
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		if next == nil || visited == 0 {
-			cursor = nil
+		if next == nil {
 			break
 		}
 		cursor = next
@@ -1073,12 +1119,13 @@ func (m *kvMeta) cleanupStatsAckOrphans(now int64) error {
 					if isLocalStatsSid(sid) {
 						continue
 					}
-					if tx.get(m.statsAckTombstoneKey(sid)) != nil || tx.get(m.sessionKey(sid)) != nil {
+					if len(tx.get(m.statsAckTombstoneKey(sid))) > 0 || tx.get(m.sessionKey(sid)) != nil {
 						continue
 					}
 					// Start the tombstone grace so the ack keys are reclaimed
 					// after the usual period.
 					tx.set(m.statsAckTombstoneKey(sid), m.packInt64(now))
+					tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
 				}
 				return nil
 			})
@@ -1180,7 +1227,11 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 		tx.set(m.sessionInfoKey(m.sid), sinfo)
 		// A restarted mount may reuse its sid via _JFS_META_SID; drop any
 		// stale tombstone so it cannot later reclaim this live session's ack.
-		tx.delete(m.statsAckTombstoneKey(m.sid))
+		tomb := m.statsAckTombstoneKey(m.sid)
+		if ts, ok := parseTombstoneTime(tx.get(tomb)); ok {
+			tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
+		}
+		tx.delete(tomb)
 		if changeLog {
 			m.genLog(tx, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, m.expireTime(), logEncode(sinfo))
 		}
@@ -1227,6 +1278,9 @@ func (m *kvMeta) doRefreshSession() error {
 		inodesAck = tx.get(m.statsAckKey(m.sid, totalInodes))
 		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
 		tx.set(m.sessionInfoKey(m.sid), m.currentSessionInfo())
+		if ts, ok := parseTombstoneTime(tombRaw); ok {
+			tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
+		}
 		tx.delete(m.statsAckTombstoneKey(m.sid))
 		return nil
 	})
@@ -1352,7 +1406,13 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		// Self-close writes the tombstone too: deleteStatsAck removes it on
 		// success, and if that fails or the deadline expires the tombstone is
 		// the GC path for the ack keys.
-		tx.set(m.statsAckTombstoneKey(sid), m.packInt64(time.Now().Unix()))
+		now := statsNow().Unix()
+		tomb := m.statsAckTombstoneKey(sid)
+		if ts, ok := parseTombstoneTime(tx.get(tomb)); ok {
+			tx.delete(m.statsTombstoneExpiryKey(ts, sid))
+		}
+		tx.set(tomb, m.packInt64(now))
+		tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
 		if m.getFormat().ChangeLog {
 			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)
 		}
@@ -1774,10 +1834,8 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 	ackKey := m.statsAckKey(sid, name)
 	ctx = ctx.WithValue(txMethodKey{}, "incrStatsCounter:"+name)
 	err := m.txn(ctx, func(tx *kvTxn) error {
-		if m.sid > 0 && tx.get(m.sessionKey(m.sid)) == nil {
-			return fmt.Errorf("session %d was cleaned up", m.sid)
-		}
-		if parseStatsAckToken(tx.get(ackKey)) == token {
+		ack := tx.get(ackKey)
+		if parseStatsAckToken(ack) == token {
 			if isLocalStatsSid(sid) {
 				// Refresh the liveness timestamp (and clear a reclaimed flag)
 				// while the owning process is still retrying this token.
@@ -1785,6 +1843,20 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 			}
 			new = parseCounter(tx.get(key))
 			return nil
+		}
+		// If the ack was already reclaimed after an ambiguous commit, its
+		// token is recorded in the reclaim marker; treat it as applied.
+		if len(ack) == 0 && m.sid > 0 {
+			if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tx.get(m.statsAckTombstoneKey(m.sid))); ok {
+				bit, reclaimedToken := 2, inodesToken
+				if name == usedSpace {
+					bit, reclaimedToken = 1, spaceToken
+				}
+				if mask&bit != 0 && reclaimedToken == token {
+					new = parseCounter(tx.get(key))
+					return nil
+				}
+			}
 		}
 		new = tx.incrBy(key, value)
 		if isLocalStatsSid(sid) {

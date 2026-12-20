@@ -343,18 +343,19 @@ func (m *baseMeta) doFlushStats() {
 
 func (m *baseMeta) doFlushStatsCtx(ctx Context) {
 	m.lockStats()
-	defer m.unlockStats()
 	if f, ok := m.en.(interface{ flushStatsCtx(Context) }); ok {
+		defer m.unlockStats()
 		f.flushStatsCtx(ctx)
 		return
 	}
 	// Engines without a context-aware flush (SQL/Redis) cannot be canceled
-	// mid-call; run the call detached so shutdown can still proceed at its
-	// deadline instead of blocking sessWG.Wait forever.
+	// mid-call. Keep fsStatsLock owned by the detached call until it actually
+	// returns, so shutdown never starts a second concurrent flush.
 	done := make(chan struct{})
 	go func() {
+		defer m.unlockStats()
+		defer close(done)
 		m.en.doFlushStats()
-		close(done)
 	}()
 	select {
 	case <-done:
@@ -371,22 +372,25 @@ func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
 	if !m.lockStatsBefore(deadline) {
 		return context.DeadlineExceeded
 	}
-	defer m.unlockStats()
 	if f, ok := m.en.(interface{ flushStatsUntil(time.Time) error }); ok {
+		defer m.unlockStats()
 		return f.flushStatsUntil(deadline)
 	}
 	if deadline.IsZero() {
+		defer m.unlockStats()
 		m.en.doFlushStats()
 		return nil
 	}
 	rem := time.Until(deadline)
 	if rem <= 0 {
+		m.unlockStats()
 		return context.DeadlineExceeded
 	}
 	done := make(chan struct{})
 	go func() {
+		defer m.unlockStats()
+		defer close(done)
 		m.en.doFlushStats()
-		close(done)
 	}()
 	timer := time.NewTimer(rem)
 	defer timer.Stop()

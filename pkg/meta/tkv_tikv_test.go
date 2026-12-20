@@ -160,19 +160,25 @@ func readTxnBool(tx *tikv.KVTxn, name string) bool {
 func TestTikvClientTxnUsesCallerContextAndCommitMode(t *testing.T) {
 	oldNew, oldTS, oldBegin := tikvNewBackoffer, tikvGetTimestamp, tikvBeginTxn
 	oldRO, oldCommit := tikvTxnIsReadOnly, tikvCommitTxn
+	oldGet, oldBatch := tikvTxnGet, tikvTxnBatchGet
 	t.Cleanup(func() {
 		tikvNewBackoffer, tikvGetTimestamp, tikvBeginTxn = oldNew, oldTS, oldBegin
 		tikvTxnIsReadOnly, tikvCommitTxn = oldRO, oldCommit
+		tikvTxnGet, tikvTxnBatchGet = oldGet, oldBatch
 	})
-	var beginCtx, commitCtx context.Context
+	var beginCtx, commitCtx, getCtx, batchCtx context.Context
 	var lastOpts transaction.TxnOptions
 	var lastTx *tikv.KVTxn
 	beginCalls := 0
+	tsCalls := 0
 	tikvNewBackoffer = func(c context.Context, maxSleep int) *tikv.Backoffer {
 		beginCtx = c
 		return tikv.NewBackoffer(c, maxSleep)
 	}
-	tikvGetTimestamp = func(*tikv.KVStore, *tikv.Backoffer, string) (uint64, error) { return 42, nil }
+	tikvGetTimestamp = func(*tikv.KVStore, *tikv.Backoffer, string) (uint64, error) {
+		tsCalls++
+		return 42, nil
+	}
 	tikvBeginTxn = func(_ *tikv.KVStore, opts ...tikv.TxnOption) (*tikv.KVTxn, error) {
 		beginCalls++
 		lastOpts = transaction.TxnOptions{}
@@ -187,13 +193,27 @@ func TestTikvClientTxnUsesCallerContextAndCommitMode(t *testing.T) {
 		commitCtx = ctx
 		return nil
 	}
+	tikvTxnGet = func(_ *tikv.KVTxn, ctx context.Context, _ []byte) ([]byte, error) {
+		getCtx = ctx
+		return []byte("v"), nil
+	}
+	tikvTxnBatchGet = func(_ *tikv.KVTxn, ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+		batchCtx = ctx
+		return map[string][]byte{}, nil
+	}
+	body := func(tx *kvTxn) error {
+		tx.get([]byte("k"))
+		tx.gets([]byte("k"))
+		return nil
+	}
 
 	statsCtx := Background().WithValue(txMethodKey{}, "incrStatsCounter:usedSpace")
-	if err := (&tikvClient{}).txn(statsCtx, func(*kvTxn) error { return nil }, 0); err != nil {
+	if err := (&tikvClient{}).txn(statsCtx, body, 0); err != nil {
 		t.Fatalf("txn: %s", err)
 	}
-	if beginCalls != 1 || beginCtx != statsCtx || commitCtx != statsCtx {
-		t.Fatalf("stats txn beginCalls=%d beginCtx=%v commitCtx=%v, want caller ctx", beginCalls, beginCtx, commitCtx)
+	if beginCalls != 1 || beginCtx != statsCtx || commitCtx != statsCtx || getCtx != statsCtx || batchCtx != statsCtx {
+		t.Fatalf("stats txn ctx mismatch beginCalls=%d begin=%v commit=%v get=%v batchGet=%v",
+			beginCalls, beginCtx, commitCtx, getCtx, batchCtx)
 	}
 	if lastOpts.StartTS == nil || *lastOpts.StartTS != 42 {
 		t.Fatalf("stats txn StartTS = %v, want 42 from begin(ctx)", lastOpts.StartTS)
@@ -202,15 +222,90 @@ func TestTikvClientTxnUsesCallerContextAndCommitMode(t *testing.T) {
 		t.Fatal("stats counter txn must use plain 2PC")
 	}
 
+	getCtx, batchCtx = nil, nil
 	normalCtx := Background().WithValue(txMethodKey{}, "incrCounter:nextInode")
-	if err := (&tikvClient{}).txn(normalCtx, func(*kvTxn) error { return nil }, 0); err != nil {
+	if err := (&tikvClient{}).txn(normalCtx, body, 0); err != nil {
 		t.Fatalf("txn: %s", err)
 	}
-	if beginCalls != 2 || beginCtx != normalCtx || commitCtx != normalCtx {
-		t.Fatalf("normal txn beginCalls=%d beginCtx=%v commitCtx=%v, want caller ctx", beginCalls, beginCtx, commitCtx)
+	if beginCalls != 2 || beginCtx != normalCtx || commitCtx != normalCtx || getCtx != normalCtx || batchCtx != normalCtx {
+		t.Fatalf("normal txn ctx mismatch beginCalls=%d begin=%v commit=%v get=%v batchGet=%v",
+			beginCalls, beginCtx, commitCtx, getCtx, batchCtx)
 	}
 	if !readTxnBool(lastTx, "enable1PC") || !readTxnBool(lastTx, "enableAsyncCommit") {
 		t.Fatal("normal txn must keep 1PC and async commit enabled")
+	}
+
+	// A session start TS is passed through to Begin without a TSO lookup.
+	getCtx, batchCtx = nil, nil
+	tsCalls = 0
+	sessionCtx := Background().WithValue(txSessionKey{}, uint64(7))
+	if err := (&tikvClient{}).txn(sessionCtx, body, 0); err != nil {
+		t.Fatalf("session txn: %s", err)
+	}
+	if tsCalls != 0 {
+		t.Fatalf("session txn fetched TSO %d times, want 0", tsCalls)
+	}
+	if lastOpts.StartTS == nil || *lastOpts.StartTS != 7 {
+		t.Fatalf("session txn StartTS = %v, want 7", lastOpts.StartTS)
+	}
+	if getCtx != sessionCtx || batchCtx != sessionCtx {
+		t.Fatalf("session txn get=%v batchGet=%v, want caller ctx", getCtx, batchCtx)
+	}
+}
+
+type fakeKvIter struct {
+	keys [][]byte
+	i    int
+}
+
+func (it *fakeKvIter) Valid() bool   { return it.i < len(it.keys) }
+func (it *fakeKvIter) Key() []byte   { return it.keys[it.i] }
+func (it *fakeKvIter) Value() []byte { return []byte("v") }
+func (it *fakeKvIter) Next() error   { it.i++; return nil }
+func (it *fakeKvIter) Close()        {}
+
+func TestTikvScanLimitedBehavior(t *testing.T) {
+	oldIter := tikvIterWithBatch
+	t.Cleanup(func() { tikvIterWithBatch = oldIter })
+	keys := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+	var gotBatch int
+	var it *fakeKvIter
+	tikvIterWithBatch = func(_ *tikvTxn, begin, end []byte, keysOnly bool, batch int) kvIterator {
+		gotBatch = batch
+		it = &fakeKvIter{keys: keys}
+		return it
+	}
+	tx := &tikvTxn{}
+	calls := 0
+	visited := tx.scanLimited([]byte("a"), []byte("z"), false, 2, func(k, v []byte) bool {
+		calls++
+		return true
+	})
+	if visited != 2 || calls != 2 {
+		t.Fatalf("scanLimited(limit=2) visited=%d calls=%d, want 2/2", visited, calls)
+	}
+	if gotBatch != 2 {
+		t.Fatalf("scanLimited(limit=2) batch = %d, want 2", gotBatch)
+	}
+
+	calls = 0
+	visited = tx.scanLimited([]byte("a"), []byte("z"), false, 0, func(k, v []byte) bool {
+		calls++
+		return true
+	})
+	if visited != 3 || calls != 3 || gotBatch != tikvDefaultScanBatch {
+		t.Fatalf("scanLimited(limit=0) visited=%d calls=%d batch=%d, want 3/3/%d",
+			visited, calls, gotBatch, tikvDefaultScanBatch)
+	}
+
+	calls = 0
+	visited = tx.scanLimited([]byte("a"), []byte("z"), false, 1, func(k, v []byte) bool {
+		calls++
+		return true
+	})
+	if visited != 1 || calls != 1 || gotBatch != 2 {
+		t.Fatalf("scanLimited(limit=1) visited=%d calls=%d batch=%d, want 1/1/2",
+			visited, calls, gotBatch)
 	}
 }
 
@@ -220,6 +315,9 @@ func TestTikvScanBatchSize(t *testing.T) {
 	}
 	if got := tikvScanBatchSize(0); got != tikvDefaultScanBatch {
 		t.Fatalf("tikvScanBatchSize(0) = %d, want %d", got, tikvDefaultScanBatch)
+	}
+	if got := tikvScanBatchSize(1); got != 2 {
+		t.Fatalf("tikvScanBatchSize(1) = %d, want 2 (client-go minimum)", got)
 	}
 	if got := tikvScanBatchSize(1 << 20); got != tikvDefaultScanBatch {
 		t.Fatalf("tikvScanBatchSize(1<<20) = %d, want %d", got, tikvDefaultScanBatch)

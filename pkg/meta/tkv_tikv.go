@@ -153,14 +153,22 @@ func (tx *tikvTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []by
 const tikvDefaultScanBatch = 10240
 
 func tikvScanBatchSize(limit int) int {
-	if limit > 0 && limit < tikvDefaultScanBatch {
+	if limit == 1 {
+		// client-go bumps a scan batch <= 1 to the 10240 default.
+		return 2
+	}
+	if limit > 1 && limit < tikvDefaultScanBatch {
 		return limit
 	}
 	return tikvDefaultScanBatch
 }
 
+var tikvIterWithBatch = func(tx *tikvTxn, begin, end []byte, keysOnly bool, batch int) kvIterator {
+	return tx.iterWithBatch(begin, end, keysOnly, batch)
+}
+
 func (tx *tikvTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
-	it := tx.iterWithBatch(begin, end, keysOnly, tikvScanBatchSize(limit))
+	it := tikvIterWithBatch(tx, begin, end, keysOnly, tikvScanBatchSize(limit))
 	defer it.Close()
 	var n int
 	for it.Valid() {
@@ -396,7 +404,10 @@ const statsTsoMaxBackoffMs = 15000 // same as transaction.TsoMaxBackoff in clien
 
 // Test seams for TiKV context/commit behavior tests.
 var (
-	tikvNewBackoffer = tikv.NewBackoffer
+	tikvNewBackoffer = func(ctx context.Context, maxSleep int) *tikv.Backoffer {
+		// Match client-go's KVStore.Begin (NewBackofferWithVars with nil vars).
+		return tikv.NewBackofferWithVars(ctx, maxSleep, nil)
+	}
 	tikvGetTimestamp = func(c *tikv.KVStore, bo *tikv.Backoffer, scope string) (uint64, error) {
 		return c.GetTimestampWithRetry(bo, scope)
 	}
