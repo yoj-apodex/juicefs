@@ -1660,10 +1660,24 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 	if err != nil {
 		return err
 	}
-	changedInTx := func(tx *kvTxn) bool {
-		return !bytes.Equal(tx.get(m.sessionKey(sid)), initialSess) ||
-			!bytes.Equal(tx.get(m.sessionInfoKey(sid)), initialInfo)
+	sessionChangedInTx := func(tx *kvTxn, touch bool) bool {
+		curSess := tx.get(m.sessionKey(sid))
+		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(tx.get(m.sessionInfoKey(sid)), initialInfo) {
+			return true
+		}
+		if touch {
+			// Include the session key in the write set so backends that only
+			// detect write-write conflicts (TiKV) retry when the session is
+			// refreshed or recreated concurrently.
+			if len(curSess) > 0 {
+				tx.set(m.sessionKey(sid), curSess)
+			} else {
+				tx.delete(m.sessionKey(sid))
+			}
+		}
+		return false
 	}
+	guardInTx := func(tx *kvTxn) bool { return sessionChangedInTx(tx, true) }
 	sessionChanged := func() (bool, error) {
 		curSess, err := m.get(m.sessionKey(sid))
 		if err != nil {
@@ -1683,7 +1697,7 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 			for o := range ls {
 				if o.sid == sid {
 					if err = m.txn(ctx, func(tx *kvTxn) error {
-						if changedInTx(tx) {
+						if guardInTx(tx) {
 							return nil
 						}
 						v := tx.get([]byte(k))
@@ -1713,7 +1727,7 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 			for o := range ls {
 				if o.sid == sid {
 					if err = m.txn(ctx, func(tx *kvTxn) error {
-						if changedInTx(tx) {
+						if guardInTx(tx) {
 							return nil
 						}
 						v := tx.get([]byte(k))
@@ -1745,7 +1759,7 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 				return nil
 			}
 			inode := m.decodeInode(key[10:]) // "SS" + sid
-			sessChanged, derr := m.doDeleteSustainedInodeIf(sid, inode, changedInTx)
+			sessChanged, derr := m.doDeleteSustainedInodeIf(sid, inode, guardInTx)
 			if derr != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, derr)
 				fail = true
@@ -1762,7 +1776,7 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	}
 	return m.txn(ctx, func(tx *kvTxn) error {
-		if changedInTx(tx) {
+		if sessionChangedInTx(tx, false) {
 			return nil
 		}
 		tx.delete(m.sessionKey(sid))
@@ -1775,10 +1789,17 @@ func (m *kvMeta) doCleanStaleSession(sid uint64) error {
 		// the GC path for the ack keys.
 		now := statsNow().Unix()
 		tomb := m.statsAckTombstoneKey(sid)
-		if ts, ok := parseTombstoneTime(tx.get(tomb)); ok {
+		tombRaw := tx.get(tomb)
+		if ts, ok := parseTombstoneTime(tombRaw); ok {
 			tx.delete(m.statsTombstoneExpiryKey(ts, sid))
 		}
-		tx.set(tomb, m.packInt64(now))
+		if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tombRaw); ok {
+			// Preserve tokens already reclaimed from earlier ack keys so a
+			// pending retry cannot be applied a second time.
+			tx.set(tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
+		} else {
+			tx.set(tomb, m.packInt64(now))
+		}
 		tx.set(m.statsTombstoneExpiryKey(now, sid), []byte{1})
 		if m.getFormat().ChangeLog {
 			m.genLog(tx, time.Now(), "CLEANSESSION(%d)", sid)

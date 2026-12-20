@@ -3499,3 +3499,176 @@ func TestStatsFlushStaleCleanupGuardsSustainedInodeInsideTxn(t *testing.T) {
 		t.Fatalf("tombstone written for revived session: tomb=%v err=%v", v, err)
 	}
 }
+
+// tikvWriteConflictTxn emulates TiKV snapshot isolation: reads do not conflict
+// at commit, but a key written by the transaction conflicts if it changed
+// after the transaction read it.
+type tikvWriteConflictTxn struct {
+	*memTxn
+	readVer map[string]int
+	wrote   map[string]bool
+	onGet   func([]byte)
+}
+
+func (t *tikvWriteConflictTxn) get(key []byte) []byte {
+	k := string(key)
+	v := t.memTxn.get(key)
+	if _, ok := t.readVer[k]; !ok {
+		t.readVer[k] = t.memTxn.observed[k]
+	}
+	delete(t.memTxn.observed, k)
+	if t.onGet != nil {
+		t.onGet(key)
+	}
+	return v
+}
+
+func (t *tikvWriteConflictTxn) set(key, value []byte) {
+	t.wrote[string(key)] = true
+	t.memTxn.set(key, value)
+}
+
+func (t *tikvWriteConflictTxn) delete(key []byte) {
+	t.wrote[string(key)] = true
+	t.memTxn.delete(key)
+}
+
+type tikvWriteConflictClient struct {
+	tkvClient
+	onGet func([]byte)
+}
+
+func (c *tikvWriteConflictClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	mem, ok := c.tkvClient.(*memKV)
+	if !ok {
+		return c.tkvClient.txn(ctx, f, retry)
+	}
+	tx := &memTxn{store: mem, observed: make(map[string]int), buffer: make(map[string][]byte)}
+	wt := &tikvWriteConflictTxn{memTxn: tx, readVer: make(map[string]int), wrote: make(map[string]bool), onGet: c.onGet}
+	if err := f(&kvTxn{wt, retry}); err != nil {
+		return err
+	}
+	if len(tx.buffer) == 0 {
+		return nil
+	}
+	mem.Lock()
+	defer mem.Unlock()
+	for k := range tx.buffer {
+		rv, ok := wt.readVer[k]
+		if !ok {
+			continue
+		}
+		it := mem.get(k)
+		if it == nil && rv != 0 || it != nil && it.ver > rv {
+			return errors.New("write conflict: simulated TiKV")
+		}
+	}
+	for k, v := range tx.buffer {
+		mem.set(k, v)
+	}
+	return nil
+}
+
+func TestStatsFlushStaleCleanupGuardsSustainedInodeOnTiKVWriteConflict(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(12)
+	const ino Ino = 6666
+	oldExpire := time.Now().Add(-time.Hour).Unix()
+	newExpire := time.Now().Add(time.Hour).Unix()
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.sessionKey(sid), km.packInt64(oldExpire))
+		tx.set(km.sessionInfoKey(sid), []byte("info"))
+		tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 4096, Nlink: 1}))
+		tx.set(km.sustainedKey(sid, ino), []byte{1})
+		return nil
+	}, 0); err != nil {
+		t.Fatalf("seed: %s", err)
+	}
+	base := km.client
+	client := &tikvWriteConflictClient{tkvClient: base}
+	var once sync.Once
+	client.onGet = func(key []byte) {
+		if !bytes.Equal(key, km.sessionKey(sid)) {
+			return
+		}
+		once.Do(func() {
+			if err := base.txn(Background(), func(tx *kvTxn) error {
+				tx.set(km.sessionKey(sid), km.packInt64(newExpire))
+				return nil
+			}, 0); err != nil {
+				t.Fatalf("inject refresh: %s", err)
+			}
+		})
+	}
+	km.client = client
+	if err := km.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("doCleanStaleSession: %s", err)
+	}
+	km.client = base
+	if v, err := km.get(km.sessionKey(sid)); err != nil || len(v) == 0 {
+		t.Fatalf("refreshed session row deleted: row=%v err=%v", v, err)
+	}
+	if v, err := km.get(km.inodeKey(ino)); err != nil || len(v) == 0 {
+		t.Fatalf("inode of refreshed session was deleted: inode=%v err=%v", v, err)
+	}
+	if v, err := km.get(km.sustainedKey(sid, ino)); err != nil || len(v) == 0 {
+		t.Fatalf("sustained key of refreshed session was deleted: key=%v err=%v", v, err)
+	}
+}
+
+type failOnceStatsFlushClient struct {
+	tkvClient
+	fail atomic.Bool
+}
+
+func (c *failOnceStatsFlushClient) txn(ctx context.Context, fn func(*kvTxn) error, retry int) error {
+	if name, _ := ctx.Value(txMethodKey{}).(string); strings.HasPrefix(name, "incrStatsCounter:") && c.fail.CompareAndSwap(true, false) {
+		return errors.New("injected first close flush failure")
+	}
+	return c.tkvClient.txn(ctx, fn, retry)
+}
+
+func TestStatsFlushStaleCleanupPreservesReclaimMarker(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	km.sid = 55
+	if err := km.doNewSession([]byte("{}"), true); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	km.client = &uncertainClient{tkvClient: mem, memClient: mem}
+	km.doFlushStats()
+	km.client = mem
+	if km.statsSpacePending != 4096 || km.statsSpaceToken == 0 {
+		t.Fatalf("setup pending=%d token=%d", km.statsSpacePending, km.statsSpaceToken)
+	}
+	if err := km.doCleanStaleSession(km.sid); err != nil {
+		t.Fatalf("stale cleanup: %s", err)
+	}
+	oldNow := statsNow
+	statsNow = func() time.Time { return time.Now().Add(statsAckStaleGrace + time.Hour) }
+	if err := km.cleanupStatsAck(); err != nil {
+		statsNow = oldNow
+		t.Fatalf("cleanupStatsAck: %s", err)
+	}
+	statsNow = oldNow
+	marker, err := km.get(km.statsAckTombstoneKey(km.sid))
+	if err != nil {
+		t.Fatalf("get tombstone: %s", err)
+	}
+	if _, _, _, _, ok := parseStatsReclaim(marker); !ok {
+		t.Fatalf("tombstone is not a reclaim marker before close: %x", marker)
+	}
+	fail := &failOnceStatsFlushClient{tkvClient: mem}
+	fail.fail.Store(true)
+	km.client = fail
+	if err := km.CloseSession(); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	km.client = mem
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after CloseSession = %d err=%v, want 4096 (no double count)", v, err)
+	}
+}
