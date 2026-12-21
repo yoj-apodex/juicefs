@@ -3037,7 +3037,9 @@ func (m *redisMeta) readRedisSessionStateBatch(ctx Context, rds redisPipeliner, 
 		genCmd = pipe.Get(ctx, m.sessionGenKey(sid))
 		infoCmd = pipe.HGet(ctx, m.sessionInfos(), ssid)
 		scoreCmd = pipe.ZScore(ctx, m.allSessions(), ssid)
-		legacyCmd = pipe.ZScore(ctx, legacySessions, ssid)
+		if m.prefix == "" {
+			legacyCmd = pipe.ZScore(ctx, legacySessions, ssid)
+		}
 		for i, k := range inodeKeys {
 			inodeCmds[i] = pipe.Get(ctx, k)
 		}
@@ -3064,10 +3066,12 @@ func (m *redisMeta) readRedisSessionStateBatch(ctx Context, rds redisPipeliner, 
 	} else if e != redis.Nil {
 		return snap, nil, nil, nil, e
 	}
-	if v, e := legacyCmd.Result(); e == nil {
-		snap.hasLegacy, snap.legacyScore = true, v
-	} else if e != redis.Nil {
-		return snap, nil, nil, nil, e
+	if legacyCmd != nil {
+		if v, e := legacyCmd.Result(); e == nil {
+			snap.hasLegacy, snap.legacyScore = true, v
+		} else if e != redis.Nil {
+			return snap, nil, nil, nil, e
+		}
 	}
 	for i, cmd := range inodeCmds {
 		if v, e := cmd.Bytes(); e == nil {
@@ -3152,7 +3156,15 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 	const batchSize = redisCleanupBatchSize
 	// release locks
 	key := m.lockedKey(sid)
-	if locks, lerr := m.rdb.SMembers(ctx, key).Result(); lerr == nil {
+	if allLocks, lerr := m.rdb.SMembers(ctx, key).Result(); lerr == nil {
+		locks := make([]string, 0, len(allLocks))
+		for _, k := range allLocks {
+			if !strings.HasPrefix(k, m.prefix) {
+				logger.Warnf("Skip invalid lock key %q of sid %d", k, sid)
+				continue
+			}
+			locks = append(locks, k)
+		}
 		for start := 0; start < len(locks); start += batchSize {
 			if !epochOK() {
 				return nil
@@ -3444,6 +3456,10 @@ func (m *redisMeta) doDeleteSustainedInodesBatch(sid uint64, ssid string, inodes
 			if !ok {
 				continue
 			}
+			if len(vals[i]) < 63 {
+				logger.Warnf("Skip malformed attr of inode %d (len=%d)", inodes[i], len(vals[i]))
+				continue
+			}
 			var attr Attr
 			m.parseAttr(vals[i], &attr)
 			aligned := align4K(attr.Length)
@@ -3524,6 +3540,10 @@ func (m *redisMeta) doDeleteSustainedInodeIf(sid uint64, inode Ino, guard *redis
 			if err != nil {
 				return err
 			}
+		}
+		if len(a) < 63 {
+			logger.Warnf("Skip malformed attr of inode %d (len=%d)", inode, len(a))
+			return nil
 		}
 		m.parseAttr(a, &attr)
 		newSpace = -align4K(attr.Length)

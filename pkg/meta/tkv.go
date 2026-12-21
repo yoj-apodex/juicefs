@@ -4004,6 +4004,10 @@ func (m *kvMeta) doDeleteSustainedInodeIf(sid uint64, inode Ino, guard func(*kvT
 		if a == nil {
 			return nil
 		}
+		if len(a) < 63 {
+			logger.Warnf("Skip malformed attr of inode %d (len=%d)", inode, len(a))
+			return nil
+		}
 		m.parseAttr(a, &attr)
 		newSpace = -align4K(attr.Length)
 		tx.set(m.delfileKey(inode, attr.Length), m.packInt64(time.Now().Unix()))
