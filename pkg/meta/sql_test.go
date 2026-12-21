@@ -559,13 +559,21 @@ func TestSQLCleanupSelfClosePartialAndForeignMetadata(t *testing.T) {
 			t.Fatalf("update session: %s", err)
 		}
 	}
-	// Partial metadata (missing Info) with a live row skips self-clean.
-	update(time.Now().Add(time.Hour).Unix(), nil)
+	// Partial metadata (missing Info) with an allowed expiry skips self-clean.
+	update(m.expireTime(), nil)
 	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := countSession(); n != 1 {
 		t.Fatalf("partial-info self-clean deleted session row: rows=%d", n)
+	}
+	// Mismatched Info with an allowed expiry also skips self-clean.
+	update(m.expireTime(), []byte(`{"remote":true}`))
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("mismatched-info self-clean deleted session row: rows=%d", n)
 	}
 	// Matching Info but an expiry beyond what this process could write skips.
 	update(time.Now().Add(time.Hour).Unix(), []byte(`{"local":true}`))
@@ -582,5 +590,62 @@ func TestSQLCleanupSelfClosePartialAndForeignMetadata(t *testing.T) {
 	}
 	if n := countSession(); n != 0 {
 		t.Fatalf("own expired self-clean left %d rows, want 0", n)
+	}
+}
+
+func TestSQLCleanupMissingSessionRowCleansOrphanLocks(t *testing.T) {
+	mc, err := newSQLMeta("sqlite3", filepath.Join(t.TempDir(), "jfs-cleanup-missing.db"), testConfig())
+	if err != nil {
+		t.Fatalf("newSQLMeta: %s", err)
+	}
+	m := mc.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if err := m.doInit(&Format{Name: "test"}, true); err != nil {
+		t.Fatalf("doInit: %s", err)
+	}
+	const sid = uint64(98)
+	m.sid = sid
+	m.localStatsSession.Store(false)
+	if err := m.doNewSession([]byte(`{"local":true}`), false); err != nil {
+		t.Fatalf("doNewSession: %s", err)
+	}
+	if err := m.txn(func(s *xorm.Session) error {
+		if _, err := s.Delete(&session2{Sid: sid}); err != nil {
+			return err
+		}
+		if err := mustInsert(s, &flock{Inode: 123, Sid: sid, Owner: 1, Ltype: 1}); err != nil {
+			return err
+		}
+		return mustInsert(s, &plock{Inode: 124, Sid: sid, Owner: 2, Records: []byte{}})
+	}); err != nil {
+		t.Fatalf("seed orphan locks: %s", err)
+	}
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil); err != nil {
+		t.Fatalf("cleanup missing row: %s", err)
+	}
+	var flocks []flock
+	var plocks []plock
+	if err := m.simpleTxn(Background(), func(s *xorm.Session) error {
+		if err := s.Where("sid=?", sid).Find(&flocks); err != nil {
+			return err
+		}
+		return s.Where("sid=?", sid).Find(&plocks)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(flocks) != 0 || len(plocks) != 0 {
+		t.Fatalf("orphan locks left after missing-row self-clean: flocks=%d plocks=%d", len(flocks), len(plocks))
+	}
+	if err := m.doNewSession([]byte(`{"local":true}`), true); err != nil {
+		t.Fatalf("reauth update doNewSession: %s", err)
+	}
+	var rows []session2
+	if err := m.simpleTxn(Background(), func(s *xorm.Session) error {
+		return s.Where("sid=?", sid).Find(&rows)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("update doNewSession did not recreate missing session row: rows=%d", len(rows))
 	}
 }

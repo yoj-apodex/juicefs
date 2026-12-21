@@ -792,7 +792,12 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 		beans := session2{Sid: m.sid, Expire: m.expireTime(), Info: sinfo}
 		if update {
 			err = m.txn(func(s *xorm.Session) error {
-				_, err = s.Cols("expire", "info").Update(&beans, &session2{Sid: beans.Sid})
+				var n int64
+				n, err = s.Cols("expire", "info").Update(&beans, &session2{Sid: beans.Sid})
+				if err == nil && n == 0 {
+					logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
+					err = mustInsert(s, &beans)
+				}
 				if err == nil {
 					m.genLog(Background(), s, time.Now().UnixNano(), "NEWSESSION(%d,%d,%s)", m.sid, beans.Expire, logEncode(sinfo))
 				}
@@ -3277,8 +3282,13 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	}
 	if selfClean && sid == m.sid {
 		own, _ := m.sessionJSON.Load().([]byte)
-		if len(own) == 0 || !hasInitial || len(initialSession.Info) == 0 ||
-			!bytes.Equal(initialSession.Info, own) || initialSession.Expire > m.expireTime()+5 {
+		if len(own) == 0 {
+			return nil
+		}
+		// A present row must be exactly ours; an absent row (already cleaned)
+		// still allows guarded cleanup of orphaned locks/sustained entries.
+		if hasInitial && (len(initialSession.Info) == 0 ||
+			!bytes.Equal(initialSession.Info, own) || initialSession.Expire > m.expireTime()+5) {
 			return nil
 		}
 	}

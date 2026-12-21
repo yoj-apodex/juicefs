@@ -1851,13 +1851,19 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		return nil
 	}
 	if selfClean && sid == m.sid {
-		// A remote mount may have reused this sid, or the metadata may be a
-		// partial write; only clean a live-looking session that still carries
-		// our exact info and an expiry we could have written.
+		// If a session row exists it must be exactly ours (not a partial write
+		// or a reused sid). An absent row means stale cleanup already removed
+		// it; orphaned locks/sustained entries are still cleaned under the
+		// per-transaction session guard.
 		own, _ := m.sessionJSON.Load().([]byte)
-		if len(own) == 0 || len(initialSess) != 8 || len(initialInfo) == 0 ||
-			!bytes.Equal(initialInfo, own) || m.parseInt64(initialSess) > m.expireTime()+5 {
+		if len(own) == 0 {
 			return nil
+		}
+		if len(initialSess) != 0 || len(initialInfo) != 0 {
+			if len(initialSess) != 8 || len(initialInfo) == 0 ||
+				!bytes.Equal(initialInfo, own) || m.parseInt64(initialSess) > m.expireTime()+5 {
+				return nil
+			}
 		}
 	}
 	sessionChangedInTx := func(tx *kvTxn, touch bool) bool {
@@ -1886,6 +1892,10 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	ctx := Background()
 	if flocks, err := m.scanValues(ctx, m.fmtKey("F"), -1, nil); err == nil {
 		for k, v := range flocks {
+			if len(k) != 9 || len(v)%17 != 0 {
+				logger.Warnf("Skip invalid flock key/value: len(k)=%d len(v)=%d", len(k), len(v))
+				continue
+			}
 			ls := unmarshalFlock(v)
 			for o := range ls {
 				if o.sid == sid {
@@ -1897,6 +1907,9 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 							return nil
 						}
 						v := tx.get([]byte(k))
+						if len(v)%17 != 0 {
+							return nil
+						}
 						ls := unmarshalFlock(v)
 						delete(ls, o)
 						if len(ls) > 0 {
@@ -1921,6 +1934,10 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 
 	if plocks, err := m.scanValues(ctx, m.fmtKey("P"), -1, nil); err == nil {
 		for k, v := range plocks {
+			if len(k) != 9 || !validPlockBuffer(v) {
+				logger.Warnf("Skip invalid plock key/value: len(k)=%d len(v)=%d", len(k), len(v))
+				continue
+			}
 			ls := unmarshalPlock(v)
 			for o := range ls {
 				if o.sid == sid {
@@ -1932,6 +1949,9 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 							return nil
 						}
 						v := tx.get([]byte(k))
+						if !validPlockBuffer(v) {
+							return nil
+						}
 						ls := unmarshalPlock(v)
 						delete(ls, o)
 						if len(ls) > 0 {
@@ -1956,6 +1976,10 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 
 	if keys, err := m.scanKeys(ctx, m.fmtKey("SS", sid)); err == nil {
 		for _, key := range keys {
+			if len(key) != 18 {
+				logger.Warnf("Skip invalid sustained key len=%d for sid %d", len(key), sid)
+				continue
+			}
 			inode := m.decodeInode(key[10:]) // "SS" + sid
 			sessChanged, derr := m.doDeleteSustainedInodeIf(sid, inode, guardInTx)
 			if derr != nil {
@@ -2011,10 +2035,24 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	})
 }
 
+func validPlockBuffer(buf []byte) bool {
+	for len(buf) > 0 {
+		if len(buf) < 20 {
+			return false
+		}
+		n := int(binary.BigEndian.Uint32(buf[16:20]))
+		if n < 0 || n > len(buf)-20 {
+			return false
+		}
+		buf = buf[20+n:]
+	}
+	return true
+}
+
 func (m *kvMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 	ctx := Background()
 	vals, err := m.scanValues(ctx, m.fmtKey("SE"), limit, func(k, v []byte) bool {
-		if len(v) != 8 {
+		if len(k) != 10 || len(v) != 8 {
 			return false
 		}
 		return m.parseInt64(v) < time.Now().Unix()
@@ -2033,7 +2071,7 @@ func (m *kvMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 
 	// check clients with version before 1.0-beta3 as well
 	vals, err = m.scanValues(ctx, m.fmtKey("SH"), limit, func(k, v []byte) bool {
-		if len(v) != 8 {
+		if len(k) != 10 || len(v) != 8 {
 			return false
 		}
 		return m.parseInt64(v) < time.Now().Add(time.Minute*-5).Unix()

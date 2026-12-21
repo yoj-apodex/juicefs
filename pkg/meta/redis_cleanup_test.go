@@ -160,7 +160,8 @@ func (s *fakeRedisServer) serve(conn net.Conn) {
 			s.db.mu.Unlock()
 			inMulti, queue, watched = false, nil, make(map[string]uint64)
 		case "DISCARD":
-			inMulti, queue, watched = false, nil, make(map[string]uint64)
+			// DISCARD drops the queued transaction but keeps WATCH active.
+			inMulti, queue = false, nil
 			reply = "+OK\r\n"
 		case "MULTI":
 			inMulti, queue = true, nil
@@ -174,6 +175,9 @@ func (s *fakeRedisServer) serve(conn net.Conn) {
 			s.db.mu.Unlock()
 			reply = "+OK\r\n"
 		case "UNWATCH":
+			s.db.mu.Lock()
+			s.callHookLocked(args)
+			s.db.mu.Unlock()
 			watched = make(map[string]uint64)
 			reply = "+OK\r\n"
 		default:
@@ -409,6 +413,13 @@ func (s *fakeRedisServer) execLocked(args []string) string {
 		s.db.kv[args[1]] = strconv.FormatInt(v, 10)
 		s.touchLocked(args[1])
 		return fmt.Sprintf(":%d\r\n", v)
+	case "DECRBY":
+		v, _ := strconv.ParseInt(s.db.kv[args[1]], 10, 64)
+		d, _ := strconv.ParseInt(args[2], 10, 64)
+		v -= d
+		s.db.kv[args[1]] = strconv.FormatInt(v, 10)
+		s.touchLocked(args[1])
+		return fmt.Sprintf(":%d\r\n", v)
 	case "DECR":
 		v, _ := strconv.ParseInt(s.db.kv[args[1]], 10, 64)
 		v--
@@ -517,7 +528,7 @@ func TestRedisCleanupGuardsWithFakeServer(t *testing.T) {
 		m, _ := newFakeRedisMeta(t)
 		const sid = uint64(69)
 		ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
-		setFakeSessionScore(t, m, ssid, time.Now().Add(time.Hour).Unix())
+		setFakeSessionScore(t, m, ssid, time.Now().Add(-time.Hour).Unix())
 		if err := m.rdb.HDel(Background(), m.sessionInfos(), ssid).Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -672,5 +683,221 @@ func TestRedisCleanupLegacyRemovedInOnePass(t *testing.T) {
 	}
 	if _, err := m.rdb.ZScore(ctx, legacySessions, ssid).Result(); err != redis.Nil {
 		t.Fatalf("legacy session remains after one pass: err=%v", err)
+	}
+}
+
+func TestRedisCleanupFinalAndSustainedIdentityGuards(t *testing.T) {
+	t.Run("final", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(74)
+		ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
+		srv.db.mu.Lock()
+		var injected bool
+		srv.db.onCmd = func(args []string) {
+			if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == m.sessionInfos() {
+				injected = true
+				srv.db.kv[m.sessionGenKey(sid)] = newRedisSessionGen()
+				srv.touchLocked(m.sessionGenKey(sid))
+				srv.hashLocked(m.sessionInfos())[ssid] = `{"remote":true}`
+				srv.touchLocked(m.sessionInfos())
+			}
+		}
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSession(sid); err != nil {
+			t.Fatal(err)
+		}
+		if h, s, g := fakeRedisSessionPresent(t, m, sid, ssid); !h || !s || !g {
+			t.Fatalf("final guard deleted concurrently reused session: hash=%v score=%v gen=%v", h, s, g)
+		}
+	})
+	t.Run("sustained", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(75)
+		ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
+		const ino Ino = 125
+		ctx := Background()
+		if err := m.rdb.Set(ctx, m.inodeKey(ino), string(m.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1})), 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.sustained(sid), strconv.FormatUint(uint64(ino), 10)).Err(); err != nil {
+			t.Fatal(err)
+		}
+		srv.db.mu.Lock()
+		var injected bool
+		srv.db.onCmd = func(args []string) {
+			if !injected && strings.ToUpper(args[0]) == "ZADD" && len(args) > 1 && args[1] == m.delfiles() {
+				injected = true
+				srv.db.kv[m.sessionGenKey(sid)] = newRedisSessionGen()
+				srv.touchLocked(m.sessionGenKey(sid))
+				srv.hashLocked(m.sessionInfos())[ssid] = `{"remote":true}`
+				srv.touchLocked(m.sessionInfos())
+			}
+		}
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSession(sid); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := m.rdb.Get(ctx, m.inodeKey(ino)).Result(); err != nil || v == "" {
+			t.Fatalf("sustained guard deleted concurrently reused inode: %q err=%v", v, err)
+		}
+		members, err := m.rdb.SMembers(ctx, m.sustained(sid)).Result()
+		if err != nil || len(members) != 1 || members[0] != strconv.FormatUint(uint64(ino), 10) {
+			t.Fatalf("sustained guard changed sustained members: %v err=%v", members, err)
+		}
+		if h, s, g := fakeRedisSessionPresent(t, m, sid, ssid); !h || !s || !g {
+			t.Fatalf("sustained guard deleted reused session: hash=%v score=%v gen=%v", h, s, g)
+		}
+	})
+}
+
+func TestRedisCleanupStopsOnEpochChangeBetweenBatches(t *testing.T) {
+	m, srv := newFakeRedisMeta(t)
+	const sid = uint64(76)
+	ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
+	ctx := Background()
+	for i := 0; i < redisCleanupBatchSize+1; i++ {
+		lk := m.flockKey(Ino(1000 + i))
+		if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.db.mu.Lock()
+	var injected bool
+	srv.db.onCmd = func(args []string) {
+		if !injected && strings.ToUpper(args[0]) == "UNWATCH" {
+			injected = true
+			m.sessionEpoch.Add(1)
+		}
+	}
+	srv.db.mu.Unlock()
+	if err := m.doCleanStaleSession(sid); err != nil {
+		t.Fatal(err)
+	}
+	members, err := m.rdb.SMembers(ctx, m.lockedKey(sid)).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One remainder lock in the second batch must survive the epoch change.
+	if len(members) == 0 {
+		t.Fatalf("cleanup continued after epoch change and removed all locks")
+	}
+	if len(members) >= redisCleanupBatchSize+1 {
+		t.Fatalf("first batch was not cleaned: %d locks remain", len(members))
+	}
+}
+
+func TestRedisCleanupDetectsOldWriterRefresh(t *testing.T) {
+	seedOld := func(t *testing.T, m *redisMeta, sid uint64, ssid, info string) {
+		t.Helper()
+		m.sid = sid
+		m.localStatsSession.Store(false)
+		m.sessionJSON.Store([]byte(info))
+		ctx := Background()
+		if err := m.rdb.HSet(ctx, m.sessionInfos(), ssid, info).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.ZAdd(ctx, m.allSessions(), redis.Z{Score: float64(time.Now().Add(-time.Hour).Unix()), Member: ssid}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refreshOld := func(srv *fakeRedisServer, m *redisMeta, sid uint64, ssid string) {
+		delete(srv.db.kv, m.sessionGenKey(sid)) // old clients never create the generation key
+		srv.hashLocked(m.sessionInfos())[ssid] = `{"old-refreshed":true}`
+		srv.touchLocked(m.sessionInfos())
+		if z := srv.zsetLocked(m.allSessions()); z != nil {
+			z[ssid] = float64(time.Now().Add(time.Hour).Unix())
+		}
+		srv.touchLocked(m.allSessions())
+	}
+	t.Run("final", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(77)
+		ssid := strconv.FormatUint(sid, 10)
+		seedOld(t, m, sid, ssid, `{"old":true}`)
+		srv.db.mu.Lock()
+		var injected bool
+		srv.db.onCmd = func(args []string) {
+			if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == m.sessionInfos() {
+				injected = true
+				refreshOld(srv, m, sid, ssid)
+			}
+		}
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := m.rdb.HGet(Background(), m.sessionInfos(), ssid).Result(); err != nil || v != `{"old-refreshed":true}` {
+			t.Fatalf("old-writer refreshed info lost: %q err=%v", v, err)
+		}
+		if _, err := m.rdb.ZScore(Background(), m.allSessions(), ssid).Result(); err != nil {
+			t.Fatalf("old-writer refreshed score lost: %v", err)
+		}
+	})
+	t.Run("lock", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(78)
+		ssid := strconv.FormatUint(sid, 10)
+		seedOld(t, m, sid, ssid, `{"old":true}`)
+		const ino Ino = 126
+		lk := m.flockKey(ino)
+		ctx := Background()
+		if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+			t.Fatal(err)
+		}
+		srv.db.mu.Lock()
+		var injected bool
+		srv.db.onCmd = func(args []string) {
+			if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == lk {
+				injected = true
+				refreshOld(srv, m, sid, ssid)
+			}
+		}
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := m.rdb.HGet(ctx, lk, ssid+"_1").Result(); err != nil || v != "0" {
+			t.Fatalf("old-writer refreshed lock field lost: %q err=%v", v, err)
+		}
+	})
+}
+
+func TestRedisCleanupMissingSessionRowCleansOrphanLocks(t *testing.T) {
+	m, _ := newFakeRedisMeta(t)
+	const sid = uint64(79)
+	ssid := strconv.FormatUint(sid, 10)
+	seedFakeRedisSession(t, m, sid, `{"local":true}`)
+	ctx := Background()
+	if err := m.rdb.Del(ctx, m.sessionGenKey(sid)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.HDel(ctx, m.sessionInfos(), ssid).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.ZRem(ctx, m.allSessions(), ssid).Err(); err != nil {
+		t.Fatal(err)
+	}
+	const ino Ino = 127
+	lk := m.flockKey(ino)
+	if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.doCleanStaleSession(sid); err != nil {
+		t.Fatal(err)
+	}
+	if fields, err := m.rdb.HKeys(ctx, lk).Result(); err != nil || len(fields) != 0 {
+		t.Fatalf("missing-row self-clean left lock fields: %v err=%v", fields, err)
+	}
+	if members, err := m.rdb.SMembers(ctx, m.lockedKey(sid)).Result(); err != nil || len(members) != 0 {
+		t.Fatalf("missing-row self-clean left locked index: %v err=%v", members, err)
 	}
 }

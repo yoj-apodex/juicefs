@@ -4575,7 +4575,7 @@ func TestStatsFlushSelfCloseRejectsPartialOrForeignMetadata(t *testing.T) {
 		}
 		const ino Ino = 7777
 		if err := km.txn(Background(), func(tx *kvTxn) error {
-			tx.set(km.sessionKey(sid), km.packInt64(time.Now().Add(time.Hour).Unix()))
+			tx.set(km.sessionKey(sid), km.packInt64(km.expireTime()))
 			tx.delete(km.sessionInfoKey(sid))
 			tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1}))
 			tx.set(km.sustainedKey(sid, ino), []byte{1})
@@ -4591,6 +4591,33 @@ func TestStatsFlushSelfCloseRejectsPartialOrForeignMetadata(t *testing.T) {
 		}
 		if v, err := km.get(km.sustainedKey(sid, ino)); err != nil || len(v) == 0 {
 			t.Fatalf("partial-info self-clean deleted sustained key: %v err=%v", v, err)
+		}
+	})
+	t.Run("mismatched info", func(t *testing.T) {
+		conf := DefaultConf()
+		conf.NoBGJob = true
+		b, km := newStatsFlushTestMeta(t, conf)
+		const sid = uint64(92)
+		b.sid, km.sid = sid, sid
+		km.localStatsSession.Store(false)
+		if err := km.doNewSession([]byte(`{"local":true}`), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := km.txn(Background(), func(tx *kvTxn) error {
+			tx.set(km.sessionKey(sid), km.packInt64(km.expireTime()))
+			tx.set(km.sessionInfoKey(sid), []byte(`{"remote":true}`))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CloseSession(); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := km.get(km.sessionKey(sid)); err != nil || len(v) == 0 {
+			t.Fatalf("mismatched-info self-clean deleted session row: %v err=%v", v, err)
+		}
+		if v, err := km.get(km.sessionInfoKey(sid)); err != nil || string(v) != `{"remote":true}` {
+			t.Fatalf("mismatched-info self-clean changed session info: %q err=%v", v, err)
 		}
 	})
 	t.Run("refreshed expiry", func(t *testing.T) {
@@ -4635,4 +4662,37 @@ func t115TxGet(t *testing.T, c tkvClient, key []byte) ([]byte, error) {
 		return nil
 	}, 0)
 	return v, err
+}
+
+func TestStatsFlushSelfCloseMissingSessionRowCleansOrphanLocks(t *testing.T) {
+	conf := DefaultConf()
+	conf.NoBGJob = true
+	b, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(99)
+	b.sid, km.sid = sid, sid
+	km.localStatsSession.Store(false)
+	if err := km.doNewSession([]byte(`{"local":true}`), false); err != nil {
+		t.Fatal(err)
+	}
+	const flockIno Ino = 128
+	const plockIno Ino = 129
+	flKey := km.flockKey(flockIno)
+	plKey := km.plockKey(plockIno)
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.delete(km.sessionKey(sid))
+		tx.delete(km.sessionInfoKey(sid))
+		tx.set(flKey, marshalFlock(map[lockOwner]byte{{sid, 1}: 1}))
+		tx.set(plKey, marshalPlock(map[lockOwner][]byte{{sid, 2}: []byte("0")}))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CloseSession(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range [][]byte{flKey, plKey} {
+		if v, err := km.get(key); err != nil || len(v) != 0 {
+			t.Fatalf("missing-row self-clean left lock key %s: %v err=%v", key, v, err)
+		}
+	}
 }
