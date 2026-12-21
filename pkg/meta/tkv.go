@@ -103,12 +103,17 @@ type kvMeta struct {
 
 	// Pending counter delta and its idempotency token. Protected by
 	// baseMeta.fsStatsLock; a retry after an ambiguous commit reuses the same
-	// token so an already-applied increment is not counted twice.
-	statsSpacePending  int64
-	statsSpaceToken    int64
-	statsInodesPending int64
-	statsInodesToken   int64
-	statsLocalSid      uint64 // isolated ack-key namespace for record=false sessions
+	// token so an already-applied increment is not counted twice. The
+	// MaybeCommitted flags become true once the transaction callback reached
+	// the commit path, so a retry after the dedup window can distinguish a
+	// definitely uncommitted delta from one whose commit outcome is unknown.
+	statsSpacePending         int64
+	statsSpaceToken           int64
+	statsSpaceMaybeCommitted  bool
+	statsInodesPending        int64
+	statsInodesToken          int64
+	statsInodesMaybeCommitted bool
+	statsLocalSid             uint64 // isolated ack-key namespace for record=false sessions
 
 	// cleanupStatsAck is single-flight per process and across mounts via a
 	// lease key; cursors are persisted in XFK keys so cleanup leadership can
@@ -699,6 +704,29 @@ func statsTokenExpired(token int64, now time.Time) bool {
 	return ts < now.Unix()-int64((2*statsAckStaleGrace+time.Hour)/time.Second)
 }
 
+// statsTokenNeedsEvidence reports whether cleanup must keep the ack/reclaim
+// record for token while a delayed retry with that token is still accepted by
+// incrStatsCounter. Legacy tokens without a timestamp keep the original
+// two-grace cleanup behavior.
+func statsTokenNeedsEvidence(token int64, now time.Time) bool {
+	if statsTokenTime(token) == 0 {
+		return false
+	}
+	return !statsTokenExpired(token, now)
+}
+
+// errStatsFlushUncertain is returned when a pending delta has lost its dedup
+// evidence (both ack and reclaim marker were garbage-collected) after its
+// transaction callback may already have committed. Re-applying could double
+// count and dropping silently could lose the delta, so the caller must report
+// it and trigger usage-counter calibration.
+var errStatsFlushUncertain = errors.New("stats flush outcome unknown after dedup window")
+
+// statsCalibrationHook is invoked when a lost stats-flush dedup record makes a
+// counter delta impossible to classify; tests override it to observe the
+// calibration trigger.
+var statsCalibrationHook = func(name string, err error) {}
+
 // statsAckKey records the token of the last counter delta a session applied.
 // It is written in the same transaction as the counter, so retrying an
 // ambiguous commit with the same token is idempotent. It is removed by
@@ -818,6 +846,16 @@ func parseStatsReclaim(v []byte) (ts int64, mask int, spaceToken, inodesToken in
 	spaceToken = int64(binary.BigEndian.Uint64(v[10:18]))
 	inodesToken = int64(binary.BigEndian.Uint64(v[18:26]))
 	return ts, mask, spaceToken, inodesToken, true
+}
+
+// statsReclaimNeedsEvidence reports whether a reclaim marker still holds a
+// token whose dedup record must be retained past the current grace period.
+func statsReclaimNeedsEvidence(mask int, spaceToken, inodesToken, now int64) bool {
+	nowTime := time.Unix(now, 0)
+	if mask&1 != 0 && statsTokenNeedsEvidence(spaceToken, nowTime) {
+		return true
+	}
+	return mask&2 != 0 && statsTokenNeedsEvidence(inodesToken, nowTime)
 }
 
 // statsAckTombstoneKey marks a stale-cleaned session whose ack keys are kept
@@ -1381,8 +1419,16 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 					tx.delete(mt.tomb)
 					tx.delete(mt.xfe)
 				}
+			} else if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tombVal); ok && statsReclaimNeedsEvidence(mask, spaceToken, inodesToken, now) {
+				// The marker aged out while its tokens are still accepted for
+				// deduplication. Keep the tokens and renew the grace period so
+				// a delayed retry cannot be applied twice.
+				tx.delete(mt.xfe)
+				tx.set(mt.tomb, packStatsReclaim(now, mask, spaceToken, inodesToken))
+				tx.set(m.statsTombstoneExpiryKey(now, mt.sid), []byte{1})
 			} else {
-				// Expired reclaim marker.
+				// Expired reclaim marker with no token still inside its dedup
+				// window.
 				tx.delete(mt.tomb)
 				tx.delete(mt.xfe)
 			}
@@ -1443,7 +1489,13 @@ func (m *kvMeta) cleanupStatsAckLocal(ctx Context, cutoff, now int64) error {
 							continue
 						}
 						if reclaimed {
-							tx.delete(key)
+							if statsTokenNeedsEvidence(token, time.Unix(now, 0)) {
+								// Still inside the replay window: renew the
+								// reclaimed record instead of deleting it.
+								tx.set(key, packReclaimedLocalStatsAck(token, now))
+							} else {
+								tx.delete(key)
+							}
 						} else {
 							// Keep the token for another grace so a delayed
 							// retry of an already-applied commit cannot
@@ -1563,10 +1615,15 @@ func (m *kvMeta) cleanupStatsAckOrphans(ctx Context, now int64) error {
 }
 
 func (m *kvMeta) flushStatsCounter(parent Context, deadline time.Time, name string, newCounter, cached, pending, token *int64) (bool, error) {
+	maybeCommitted := &m.statsInodesMaybeCommitted
+	if name == usedSpace {
+		maybeCommitted = &m.statsSpaceMaybeCommitted
+	}
 	if *pending == 0 {
 		if v := atomic.LoadInt64(newCounter); v != 0 {
 			*pending = v
 			*token = newStatsFlushToken()
+			*maybeCommitted = false
 		}
 	}
 	delta := *pending
@@ -1584,13 +1641,27 @@ func (m *kvMeta) flushStatsCounter(parent Context, deadline time.Time, name stri
 		}
 	}
 	ctx := WrapWithTimeout(parent, timeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
-	v, err := m.incrStatsCounter(ctx, name, delta, *token)
+	v, err := m.incrStatsCounter(ctx, name, delta, token, maybeCommitted)
 	ctx.Cancel()
 	if err != nil {
+		if errors.Is(err, errStatsFlushUncertain) {
+			// The commit callback may have succeeded but its dedup record is
+			// gone, so neither applying nor silently dropping is safe. Report
+			// the delta and ask for counter recalibration, then drop it from
+			// memory so later deltas are not blocked behind it.
+			logger.Errorf("Stats counter %s has an unconfirmed delta after its dedup window; recalibrate usage counters with `juicefs fsck --repair --sync-dir-stat`: %s", name, err)
+			statsCalibrationHook(name, err)
+			*pending = 0
+			*token = 0
+			*maybeCommitted = false
+			atomic.AddInt64(newCounter, -delta)
+			return false, err
+		}
 		return false, err
 	}
 	*pending = 0
 	*token = 0
+	*maybeCommitted = false
 	atomic.AddInt64(newCounter, -delta)
 	atomic.StoreInt64(cached, v)
 	return true, nil
@@ -1731,9 +1802,20 @@ func (m *kvMeta) doRefreshSession() error {
 	logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
 	var spaceAck, inodesAck, tombRaw []byte
 	waitCtx := WrapWithTimeout(parent, statsFlushTimeout)
-	if m.umounting.Load() || !m.lockStatsCtx(waitCtx) {
+	if m.umounting.Load() {
 		waitCtx.Cancel()
 		return nil
+	}
+	if !m.lockStatsCtx(waitCtx) {
+		waitErr := waitCtx.Err()
+		waitCtx.Cancel()
+		if m.umounting.Load() || parent.Canceled() {
+			return nil
+		}
+		if waitErr == nil {
+			waitErr = context.DeadlineExceeded
+		}
+		return waitErr
 	}
 	waitCtx.Cancel()
 	defer m.unlockStats()
@@ -1761,6 +1843,12 @@ func (m *kvMeta) doRefreshSession() error {
 	// tombstone, and waiting for the next refresh would skip this resolution.
 	resolveStatsPending(&m.statsSpacePending, &m.statsSpaceToken, &m.newSpace, spaceAck, tombRaw, true)
 	resolveStatsPending(&m.statsInodesPending, &m.statsInodesToken, &m.newInodes, inodesAck, tombRaw, false)
+	if m.statsSpacePending == 0 {
+		m.statsSpaceMaybeCommitted = false
+	}
+	if m.statsInodesPending == 0 {
+		m.statsInodesMaybeCommitted = false
+	}
 	return err
 }
 
@@ -2492,13 +2580,17 @@ func (m *kvMeta) incrCounterCtx(ctx Context, name string, value int64) (int64, e
 // incrStatsCounter applies a flush delta idempotently: the token is stored
 // next to the counter in the same transaction, so retrying the same pending
 // delta after an ambiguous commit returns the current value without adding it
-// again.
-func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) (int64, error) {
+// again. tokenp may be rotated when a stale token is known to be uncommitted;
+// maybeCommitted records whether a transaction callback reached the commit
+// path and therefore makes the delta's outcome uncertain.
+func (m *kvMeta) incrStatsCounter(ctx Context, name string, value int64, tokenp *int64, maybeCommitted *bool) (int64, error) {
 	var new int64
 	key := m.counterKey(name)
 	sid := m.statsAckSid()
 	ackKey := m.statsAckKey(sid, name)
 	ctx = ctx.WithValue(txMethodKey{}, "incrStatsCounter:"+name)
+	token := *tokenp
+	reachedCommit := false
 	err := m.txn(ctx, func(tx *kvTxn) error {
 		vals := tx.gets(ackKey, key)
 		ack, cur := vals[0], vals[1]
@@ -2524,13 +2616,18 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 					return nil
 				}
 			}
-			// Reclaim markers themselves are garbage-collected after two
-			// grace periods. A retry arriving after that window cannot be
-			// distinguished from an already-applied commit, so do not apply
-			// it again.
 			if statsTokenExpired(token, statsNow()) {
-				new = parseCounter(cur)
-				return nil
+				if maybeCommitted == nil || *maybeCommitted {
+					// The token outlived its reclaim marker after a
+					// transaction callback may have committed. Replaying
+					// could double count, so report and recalibrate.
+					return errStatsFlushUncertain
+				}
+				// No callback ever reached commit for this pending delta, so
+				// it is definitely uncommitted. Give the safe retry a fresh
+				// token whose dedup evidence will live through the wake-up.
+				token = newStatsFlushToken()
+				*tokenp = token
 			}
 		}
 		new = parseCounter(cur)
@@ -2544,8 +2641,12 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 			tx.set(ackKey, packCounter(token))
 		}
 		m.genLog(tx, time.Now(), "INCR_COUNTER(%s,%d)", logEncode2(name), value)
+		reachedCommit = true
 		return nil
 	})
+	if reachedCommit && maybeCommitted != nil {
+		*maybeCommitted = true
+	}
 	return new, err
 }
 

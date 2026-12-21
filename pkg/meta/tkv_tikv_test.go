@@ -350,7 +350,8 @@ func TestStatsCounterTxnMethodTagged(t *testing.T) {
 	_, km := newStatsFlushTestMeta(t, conf)
 	capture := &captureMethodClient{tkvClient: km.client, memClient: km.client}
 	km.client = capture
-	if _, err := km.incrStatsCounter(Background(), usedSpace, 1, 42); err != nil {
+	token := int64(42)
+	if _, err := km.incrStatsCounter(Background(), usedSpace, 1, &token, nil); err != nil {
 		t.Fatalf("incrStatsCounter: %s", err)
 	}
 	if !strings.HasPrefix(capture.method, "incrStatsCounter:") {

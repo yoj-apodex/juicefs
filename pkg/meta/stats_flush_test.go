@@ -1190,8 +1190,8 @@ func TestStatsFlushRefreshSkipsWhenUmountingOrStatsBusy(t *testing.T) {
 	select {
 	case err := <-done:
 		km.unlockStats()
-		if err != nil {
-			t.Fatalf("refresh while stats busy: %s", err)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("refresh while stats busy = %v, want deadline exceeded", err)
 		}
 	case <-time.After(300 * time.Millisecond):
 		km.unlockStats()
@@ -4754,18 +4754,141 @@ func TestStatsFlushExpiredPendingAfterReclaimNotReapplied(t *testing.T) {
 	if err := km.doRefreshSession(); err != nil {
 		t.Fatalf("refresh session: %s", err)
 	}
-	km.doFlushStats()
+	var calibrated []string
+	oldHook := statsCalibrationHook
+	statsCalibrationHook = func(name string, err error) { calibrated = append(calibrated, name) }
+	t.Cleanup(func() { statsCalibrationHook = oldHook })
+	if _, err := km.flushStatsCounter(Background(), time.Time{}, usedSpace, &km.newSpace, &km.usedSpace, &km.statsSpacePending, &km.statsSpaceToken); !errors.Is(err, errStatsFlushUncertain) {
+		t.Fatalf("expired ambiguous pending error = %v, want %v", err, errStatsFlushUncertain)
+	}
+	if len(calibrated) != 1 || calibrated[0] != usedSpace {
+		t.Fatalf("calibration triggers = %v, want [%s]", calibrated, usedSpace)
+	}
 	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
 		t.Fatalf("expired ambiguous pending re-applied: counter=%d err=%v want 4096", v, err)
 	}
 	if km.statsSpacePending != 0 || atomic.LoadInt64(&km.newSpace) != 0 {
-		t.Fatalf("pending=%d newSpace=%d after expired drop, want 0", km.statsSpacePending, km.newSpace)
+		t.Fatalf("pending=%d newSpace=%d after expired report, want 0", km.statsSpacePending, km.newSpace)
 	}
 	statsNow = oldNow
 	km.updateStats(1024, 0)
 	km.doFlushStats()
 	if v, err := km.getCounter(usedSpace); err != nil || v != 5120 {
 		t.Fatalf("counter with fresh token = %d err=%v want 5120", v, err)
+	}
+}
+
+func TestStatsFlushExpiredTokenKeepsDedupEvidence(t *testing.T) {
+	run := func(t *testing.T, local bool) {
+		oldNow := statsNow
+		t.Cleanup(func() { statsNow = oldNow })
+		t0 := time.Now()
+		statsNow = func() time.Time { return t0 }
+
+		conf := DefaultConf()
+		_, km := newStatsFlushTestMeta(t, conf)
+		const sid = uint64(5401)
+		if local {
+			km.sid = 0
+		} else {
+			km.sid = sid
+			if err := km.doNewSession([]byte("{}"), false); err != nil {
+				t.Fatalf("new session: %s", err)
+			}
+		}
+		km.updateStats(4096, 0)
+		mem := km.client
+		km.client = &uncertainClient{tkvClient: mem, memClient: mem}
+		km.doFlushStats() // applied, response lost
+		km.client = mem
+		if km.statsSpacePending != 4096 || km.statsSpaceToken == 0 {
+			t.Fatalf("setup pending=%d token=%d, want pending token", km.statsSpacePending, km.statsSpaceToken)
+		}
+		if !local {
+			if err := km.doCleanStaleSession(sid); err != nil {
+				t.Fatalf("clean stale: %s", err)
+			}
+		}
+
+		// First grace: active ack becomes a reclaim record.
+		statsNow = func() time.Time { return t0.Add(statsAckStaleGrace + 5*time.Minute) }
+		if err := km.cleanupStatsAck(); err != nil {
+			t.Fatalf("reclaim: %s", err)
+		}
+		// 48h10m: the old two-grace GC would drop the record before the 49h
+		// token expiry; it must stay while the token is still replayable.
+		statsNow = func() time.Time { return t0.Add(2*statsAckStaleGrace + 10*time.Minute) }
+		if err := km.cleanupStatsAck(); err != nil {
+			t.Fatalf("cleanup at 48h10m: %s", err)
+		}
+		if local {
+			raw, err := km.get(km.statsAckKey(km.statsAckSid(), usedSpace))
+			if err != nil || len(raw) == 0 {
+				t.Fatalf("local reclaim record at 48h10m = %v err=%v, want retained", raw, err)
+			}
+		} else {
+			raw, err := km.get(km.statsAckTombstoneKey(sid))
+			if err != nil || len(raw) == 0 {
+				t.Fatalf("recorded reclaim marker at 48h10m = %v err=%v, want retained", raw, err)
+			}
+		}
+
+		// 48h30m: still before the 49h token expiry, retry must dedup.
+		statsNow = func() time.Time { return t0.Add(2*statsAckStaleGrace + 30*time.Minute) }
+		km.doFlushStats()
+		if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+			t.Fatalf("counter after delayed retry = %d err=%v, want 4096 (no double count)", v, err)
+		}
+		if km.statsSpacePending != 0 || atomic.LoadInt64(&km.newSpace) != 0 {
+			t.Fatalf("pending=%d newSpace=%d after delayed retry, want 0", km.statsSpacePending, km.newSpace)
+		}
+	}
+	t.Run("local", func(t *testing.T) { run(t, true) })
+	t.Run("recorded", func(t *testing.T) { run(t, false) })
+}
+
+func TestStatsFlushUncommittedPendingExpiresAndRetriesOnce(t *testing.T) {
+	oldNow := statsNow
+	t.Cleanup(func() { statsNow = oldNow })
+	t0 := time.Now()
+	statsNow = func() time.Time { return t0 }
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5402)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 1)
+	mem := km.client
+	km.client = &failingClient{tkvClient: mem, memClient: mem, errs: 1000}
+	km.doFlushStats() // fails before the transaction callback runs
+	km.client = mem
+	if km.statsSpacePending != 4096 || km.statsInodesPending != 1 {
+		t.Fatalf("setup pending=%d/%d, want 4096/1", km.statsSpacePending, km.statsInodesPending)
+	}
+	if km.statsSpaceMaybeCommitted || km.statsInodesMaybeCommitted {
+		t.Fatalf("definitely uncommitted pending marked maybe-committed")
+	}
+
+	statsNow = func() time.Time { return t0.Add(2*statsAckStaleGrace + 2*time.Hour) }
+	var calibrated int
+	oldHook := statsCalibrationHook
+	statsCalibrationHook = func(string, error) { calibrated++ }
+	t.Cleanup(func() { statsCalibrationHook = oldHook })
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("usedSpace after expired uncommitted retry = %d err=%v, want 4096", v, err)
+	}
+	if v, err := km.getCounter(totalInodes); err != nil || v != 1 {
+		t.Fatalf("totalInodes after expired uncommitted retry = %d err=%v, want 1", v, err)
+	}
+	if km.statsSpacePending != 0 || km.statsInodesPending != 0 || atomic.LoadInt64(&km.newSpace) != 0 || atomic.LoadInt64(&km.newInodes) != 0 {
+		t.Fatalf("pending/new after retry = %d/%d/%d/%d, want 0", km.statsSpacePending, km.statsInodesPending, km.newSpace, km.newInodes)
+	}
+	if calibrated != 0 {
+		t.Fatalf("calibration triggered %d times for definitely uncommitted retry", calibrated)
 	}
 }
 
