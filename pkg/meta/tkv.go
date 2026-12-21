@@ -675,11 +675,28 @@ var (
 )
 
 func newStatsFlushToken() int64 {
-	for {
-		if token := rand.Int63(); token != 0 {
-			return token
-		}
+	sec := time.Now().Unix() & ((1 << 34) - 1)
+	rnd := rand.Int63n(1 << 29)
+	return (sec << 29) | rnd
+}
+
+func statsTokenTime(token int64) int64 {
+	if token <= 0 {
+		return 0
 	}
+	return (token >> 29) & ((1 << 34) - 1)
+}
+
+// statsTokenExpired reports whether a pending token is older than the window
+// during which reclaim markers keep its idempotency record. After that window
+// the old request must not be applied again, even if its response was lost.
+func statsTokenExpired(token int64, now time.Time) bool {
+	ts := statsTokenTime(token)
+	if ts == 0 {
+		// Old/manual tokens carry no timestamp; keep legacy behavior.
+		return false
+	}
+	return ts < now.Unix()-int64((2*statsAckStaleGrace+time.Hour)/time.Second)
 }
 
 // statsAckKey records the token of the last counter delta a session applied.
@@ -2506,6 +2523,14 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value, token int64) 
 					new = parseCounter(cur)
 					return nil
 				}
+			}
+			// Reclaim markers themselves are garbage-collected after two
+			// grace periods. A retry arriving after that window cannot be
+			// distinguished from an already-applied commit, so do not apply
+			// it again.
+			if statsTokenExpired(token, statsNow()) {
+				new = parseCounter(cur)
+				return nil
 			}
 		}
 		new = parseCounter(cur)

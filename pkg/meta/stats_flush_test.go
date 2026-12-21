@@ -1808,8 +1808,8 @@ func TestStatsFlushCloseDeadlineSharedWithBackground(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CloseSession = %v, want nil (stats flush errors are best-effort)", err)
 	}
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("CloseSession took %s with shared shutdown budget 150ms, want < 500ms", elapsed)
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("CloseSession took %s with shared shutdown budget 150ms, want < 400ms", elapsed)
 	}
 	if v := atomic.LoadInt64(&km.newSpace); v != 4096 {
 		t.Fatalf("newSpace = %d after deadline, want 4096 preserved", v)
@@ -4719,5 +4719,89 @@ func TestStatsFlushCleanupLegacyFreshSessionPreserved(t *testing.T) {
 	}
 	if v, err := km.get(km.legacySessionKey(sid)); err != nil || len(v) == 0 {
 		t.Fatalf("fresh legacy session key removed: %v err=%v", v, err)
+	}
+}
+
+func TestStatsFlushExpiredPendingAfterReclaimNotReapplied(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5153)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	km.client = &uncertainClient{tkvClient: mem, memClient: mem}
+	km.doFlushStats() // applied, response lost
+	km.client = mem
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("counter after ambiguous commit = %d err=%v", v, err)
+	}
+	if err := km.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("clean stale: %s", err)
+	}
+	oldNow := statsNow
+	t.Cleanup(func() { statsNow = oldNow })
+	statsNow = func() time.Time { return time.Now().Add(statsAckStaleGrace + time.Hour) }
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("reclaim ack: %s", err)
+	}
+	statsNow = func() time.Time { return time.Now().Add(2*(statsAckStaleGrace+time.Hour) + time.Minute) }
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("expire reclaim marker: %s", err)
+	}
+	if err := km.doRefreshSession(); err != nil {
+		t.Fatalf("refresh session: %s", err)
+	}
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("expired ambiguous pending re-applied: counter=%d err=%v want 4096", v, err)
+	}
+	if km.statsSpacePending != 0 || atomic.LoadInt64(&km.newSpace) != 0 {
+		t.Fatalf("pending=%d newSpace=%d after expired drop, want 0", km.statsSpacePending, km.newSpace)
+	}
+	statsNow = oldNow
+	km.updateStats(1024, 0)
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 5120 {
+		t.Fatalf("counter with fresh token = %d err=%v want 5120", v, err)
+	}
+}
+
+func TestStatsFlushReviveRetriesUncommittedPendingOnce(t *testing.T) {
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5154)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	if err := km.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("clean stale: %s", err)
+	}
+	km.updateStats(4096, 1)
+	if _, err := km.flushStatsCounter(Background(), time.Time{}, usedSpace, &km.newSpace, &km.usedSpace, &km.statsSpacePending, &km.statsSpaceToken); err != nil {
+		t.Fatalf("flush space while session missing: %s", err)
+	}
+	if err := km.doRefreshSession(); err != nil {
+		t.Fatalf("refresh session: %s", err)
+	}
+	km.updateStats(0, 0)
+	if _, err := km.flushStatsCounter(Background(), time.Time{}, totalInodes, &km.newInodes, &km.usedInodes, &km.statsInodesPending, &km.statsInodesToken); err != nil {
+		t.Fatalf("flush inodes after revive: %s", err)
+	}
+	if sp, err := km.getCounter(usedSpace); err != nil || sp != 4096 {
+		t.Fatalf("usedSpace=%d err=%v want 4096", sp, err)
+	}
+	if in, err := km.getCounter(totalInodes); err != nil || in != 1 {
+		t.Fatalf("totalInodes=%d err=%v want 1", in, err)
+	}
+	km.doFlushStats()
+	if sp, err := km.getCounter(usedSpace); err != nil || sp != 4096 {
+		t.Fatalf("usedSpace after second flush=%d err=%v want 4096 once", sp, err)
+	}
+	if in, err := km.getCounter(totalInodes); err != nil || in != 1 {
+		t.Fatalf("totalInodes after second flush=%d err=%v want 1 once", in, err)
 	}
 }
