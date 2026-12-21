@@ -560,7 +560,6 @@ func TestRedisCleanupHighBitSid(t *testing.T) {
 	srv.db.mu.Unlock()
 	const sid = (uint64(1) << 63) | 42
 	ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
-	setFakeSessionScore(t, m, ssid, time.Now().Add(-time.Hour).Unix())
 	if err := m.doCleanStaleSession(sid); err != nil {
 		t.Fatal(err)
 	}
@@ -1003,4 +1002,108 @@ func TestRedisCleanupLegacyFreshAndRefresh(t *testing.T) {
 			t.Fatalf("legacy session refreshed during final cleanup removed: %v", err)
 		}
 	})
+}
+
+func TestRedisCleanupStopsWhenAbandonedInsideBatch(t *testing.T) {
+	m, srv := newFakeRedisMeta(t)
+	const sid = uint64(83)
+	ssid := strconv.FormatUint(sid, 10)
+	ctx := Background()
+	// Old-writer style session (no generation key) so the global session key
+	// is watched and an unrelated refresh forces a batch retry.
+	if err := m.rdb.HSet(ctx, m.sessionInfos(), ssid, `{"old":true}`).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.ZAdd(ctx, m.allSessions(), redis.Z{Score: float64(time.Now().Add(-time.Hour).Unix()), Member: ssid}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	const ino Ino = 134
+	lk := m.flockKey(ino)
+	if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var abandoned atomic.Bool
+	var touched, hdelAfterAbandon atomic.Int32
+	srv.db.mu.Lock()
+	srv.db.onCmd = func(args []string) {
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "HKEYS":
+			if !abandoned.Load() {
+				abandoned.Store(true)
+			}
+			if abandoned.Load() && touched.Add(1) <= 2 {
+				srv.touchLocked(m.allSessions())
+			}
+		case "HDEL":
+			if len(args) > 1 && args[1] == lk && abandoned.Load() {
+				hdelAfterAbandon.Add(1)
+			}
+		}
+	}
+	srv.db.mu.Unlock()
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), &abandoned); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if n := hdelAfterAbandon.Load(); n > 0 {
+		t.Fatalf("cleanup queued %d lock deletions after abandonment", n)
+	}
+	if fields, err := m.rdb.HKeys(ctx, lk).Result(); err != nil || len(fields) != 1 {
+		t.Fatalf("abandoned cleanup changed lock fields: %v err=%v", fields, err)
+	}
+}
+
+func TestRedisCleanupInvalidSustainedMemberDoesNotBlockSession(t *testing.T) {
+	m, _ := newFakeRedisMeta(t)
+	const sid = uint64(84)
+	ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
+	ctx := Background()
+	if err := m.rdb.SAdd(ctx, m.sustained(sid), "not-a-number").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.doCleanStaleSession(sid); err != nil {
+		t.Fatalf("invalid sustained member blocked cleanup: %v", err)
+	}
+	if h, s, g := fakeRedisSessionPresent(t, m, sid, ssid); h || s || g {
+		t.Fatalf("session not cleaned with invalid sustained member: hash=%v score=%v gen=%v", h, s, g)
+	}
+}
+
+func TestRedisCleanupLingeringGenLegacyRefresh(t *testing.T) {
+	m, srv := newFakeRedisMeta(t)
+	const sid = uint64(85)
+	ssid := seedFakeRedisSession(t, m, sid, `{"new":true}`)
+	// Expired score with a lingering generation key from the old session.
+	setFakeSessionScore(t, m, ssid, time.Now().Add(-time.Minute).Unix())
+	srv.db.mu.Lock()
+	var injected bool
+	srv.db.onCmd = func(args []string) {
+		if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == m.sessionInfos() {
+			injected = true
+			srv.hashLocked(m.sessionInfos())[ssid] = `{"legacy-refreshed":true}`
+			srv.touchLocked(m.sessionInfos())
+			if z := srv.zsetLocked(m.allSessions()); z != nil {
+				z[ssid] = float64(time.Now().Add(time.Hour).Unix())
+			}
+			srv.touchLocked(m.allSessions())
+		}
+	}
+	srv.db.mu.Unlock()
+	if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if !injected {
+		t.Fatal("refresh injection did not run")
+	}
+	info, err := m.rdb.HGet(Background(), m.sessionInfos(), ssid).Result()
+	if err != nil || info != `{"legacy-refreshed":true}` {
+		t.Fatalf("legacy refresh with lingering gen lost info: %q err=%v", info, err)
+	}
+	score, err := m.rdb.ZScore(Background(), m.allSessions(), ssid).Result()
+	if err != nil || score <= float64(time.Now().Unix()) {
+		t.Fatalf("legacy refresh with lingering gen lost score: %v err=%v", score, err)
+	}
 }

@@ -2991,11 +2991,29 @@ type redisPipeliner interface {
 	Pipelined(ctx context.Context, fn func(redis.Pipeliner) error) ([]redis.Cmder, error)
 }
 
+func (m *redisMeta) sessionGenTrusted(s redisSessionSnapshot) bool {
+	if !s.hasGen || !s.hasScore || m.conf.Heartbeat <= 0 {
+		return false
+	}
+	i := bytes.IndexByte(s.gen, '-')
+	if i <= 0 {
+		return false
+	}
+	ns, err := strconv.ParseInt(string(s.gen[:i]), 10, 64)
+	if err != nil || ns <= 0 {
+		return false
+	}
+	expected := float64(ns)/1e9 + (m.conf.Heartbeat * 5).Seconds()
+	diff := s.score - expected
+	return diff >= -5 && diff <= 5
+}
+
 func (m *redisMeta) sessionGuardWatchKeys(sid uint64, initial *redisSessionSnapshot) []string {
 	keys := []string{m.sessionGenKey(sid)}
-	if initial == nil || !initial.hasGen {
-		// Sessions written by older clients have no generation key; watch the
-		// shared session keys so their refreshes are still detected.
+	if initial == nil || !m.sessionGenTrusted(*initial) {
+		// Sessions written by older clients (or with a lingering generation
+		// key from an earlier mount) may have info/expiry refreshed without
+		// updating the generation key; watch the shared keys for those.
 		keys = append(keys, m.sessionInfos(), m.allSessions())
 	}
 	if initial != nil && initial.hasLegacy && m.prefix == "" {
@@ -3151,11 +3169,15 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 			watch = append(watch, m.sessionGuardWatchKeys(sid, &initial)...)
 			err := m.txn(ctx, func(tx *redis.Tx) error {
 				aborted = false
+				if !epochOK() {
+					aborted = true
+					return nil
+				}
 				cur, _, _, ownerLists, err := m.readRedisSessionStateBatch(ctx, tx, sid, ssid, nil, batch)
 				if err != nil {
 					return err
 				}
-				if initial.changed(cur) {
+				if !epochOK() || initial.changed(cur) {
 					aborted = true
 					return nil
 				}
@@ -3199,8 +3221,7 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 		for _, sinode := range members {
 			inode, perr := strconv.ParseUint(sinode, 10, 64)
 			if perr != nil {
-				logger.Warnf("Invalid sustained inode %q of sid %d: %s", sinode, sid, perr)
-				fail = true
+				logger.Warnf("Skip invalid sustained inode %q of sid %d: %s", sinode, sid, perr)
 				continue
 			}
 			inodes = append(inodes, Ino(inode))
@@ -3213,7 +3234,7 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 			if end > len(inodes) {
 				end = len(inodes)
 			}
-			changed, derr := m.doDeleteSustainedInodesBatch(sid, ssid, inodes[start:end], &initial)
+			changed, derr := m.doDeleteSustainedInodesBatch(sid, ssid, inodes[start:end], &initial, epochOK)
 			if derr != nil {
 				logger.Warnf("Delete sustained inodes of sid %d (batch %d): %s", sid, end-start, derr)
 				fail = true
@@ -3236,11 +3257,15 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 	var aborted bool
 	if err := m.txn(ctx, func(tx *redis.Tx) error {
 		aborted = false
+		if !epochOK() {
+			aborted = true
+			return nil
+		}
 		cur, _, _, _, err := m.readRedisSessionState(ctx, tx, sid, ssid, "", "")
 		if err != nil {
 			return err
 		}
-		if initial.changed(cur) {
+		if !epochOK() || initial.changed(cur) {
 			aborted = true
 			return nil
 		}
@@ -3275,7 +3300,7 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 	if cur.hasGen || cur.hasInfo || cur.hasScore {
 		return nil
 	}
-	return m.removeStaleLegacySession(ctx, ssid)
+	return m.removeStaleLegacySession(ctx, ssid, epochOK)
 }
 
 func batchMembers(keys []string) []interface{} {
@@ -3286,10 +3311,14 @@ func batchMembers(keys []string) []interface{} {
 	return members
 }
 
-func (m *redisMeta) removeStaleLegacySession(ctx Context, ssid string) error {
-	var refreshed bool
+func (m *redisMeta) removeStaleLegacySession(ctx Context, ssid string, epochOK func() bool) error {
+	var aborted bool
 	err := m.rdb.Watch(ctx, func(tx *redis.Tx) error {
-		refreshed = false
+		aborted = false
+		if !epochOK() {
+			aborted = true
+			return nil
+		}
 		score, err := tx.ZScore(ctx, legacySessions, ssid).Result()
 		if err == redis.Nil {
 			return nil
@@ -3297,8 +3326,8 @@ func (m *redisMeta) removeStaleLegacySession(ctx Context, ssid string) error {
 		if err != nil {
 			return err
 		}
-		if score > float64(time.Now().Add(-5*time.Minute).Unix()) {
-			refreshed = true
+		if !epochOK() || score > float64(time.Now().Add(-5*time.Minute).Unix()) {
+			aborted = true
 			return nil
 		}
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -3307,7 +3336,7 @@ func (m *redisMeta) removeStaleLegacySession(ctx Context, ssid string) error {
 		})
 		return err
 	}, legacySessions)
-	if refreshed || err == redis.TxFailedErr {
+	if aborted || err == redis.TxFailedErr {
 		return nil
 	}
 	return err
@@ -3375,7 +3404,7 @@ func (m *redisMeta) doRefreshSession() error {
 	return err
 }
 
-func (m *redisMeta) doDeleteSustainedInodesBatch(sid uint64, ssid string, inodes []Ino, guard *redisSessionSnapshot) (bool, error) {
+func (m *redisMeta) doDeleteSustainedInodesBatch(sid uint64, ssid string, inodes []Ino, guard *redisSessionSnapshot, epochOK func() bool) (bool, error) {
 	if len(inodes) == 0 {
 		return false, nil
 	}
@@ -3397,11 +3426,15 @@ func (m *redisMeta) doDeleteSustainedInodesBatch(sid uint64, ssid string, inodes
 	var totalSpace int64
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		changed = false
+		if epochOK != nil && !epochOK() {
+			changed = true
+			return nil
+		}
 		cur, vals, exists, _, err := m.readRedisSessionStateBatch(ctx, tx, sid, ssid, inodeKeys, nil)
 		if err != nil {
 			return err
 		}
-		if guard != nil && guard.changed(cur) {
+		if (epochOK != nil && !epochOK()) || (guard != nil && guard.changed(cur)) {
 			changed = true
 			return nil
 		}
