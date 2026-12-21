@@ -1077,7 +1077,11 @@ func TestRedisCleanupLingeringGenLegacyRefresh(t *testing.T) {
 	const sid = uint64(85)
 	ssid := seedFakeRedisSession(t, m, sid, `{"new":true}`)
 	// Expired score with a lingering generation key from the old session.
-	setFakeSessionScore(t, m, ssid, time.Now().Add(-time.Minute).Unix())
+	expiry := time.Now().Add(-time.Minute).Unix()
+	setFakeSessionScore(t, m, ssid, expiry)
+	if err := m.rdb.Set(Background(), m.sessionGenKey(sid), newRedisSessionGen(expiry), time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
 	srv.db.mu.Lock()
 	var injected bool
 	srv.db.onCmd = func(args []string) {
@@ -1109,7 +1113,7 @@ func TestRedisCleanupLingeringGenLegacyRefresh(t *testing.T) {
 }
 
 func TestRedisCleanupWatchKeysScoped(t *testing.T) {
-	t.Run("modern", func(t *testing.T) {
+	t.Run("expired modern", func(t *testing.T) {
 		m, srv := newFakeRedisMeta(t)
 		m.conf.Heartbeat = 12 * time.Second
 		const sid = uint64(86)
@@ -1139,10 +1143,16 @@ func TestRedisCleanupWatchKeysScoped(t *testing.T) {
 		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
 			t.Fatal(err)
 		}
+		var info, score bool
 		for _, k := range srv.watchedKeys() {
-			if k == m.sessionInfos() || k == m.allSessions() || k == legacySessions {
-				t.Fatalf("modern cleanup watched shared key %q", k)
+			info = info || k == m.sessionInfos()
+			score = score || k == m.allSessions()
+			if k == legacySessions {
+				t.Fatal("unexpected legacy watch")
 			}
+		}
+		if !info || !score {
+			t.Fatal("expired generation must also watch session info and score")
 		}
 	})
 	t.Run("legacy", func(t *testing.T) {
@@ -1180,4 +1190,50 @@ func TestRedisCleanupWatchKeysScoped(t *testing.T) {
 			t.Fatal("legacy cleanup did not watch legacySessions")
 		}
 	})
+}
+
+func TestRedisCleanupLegacyRefreshBeforeLockDelete(t *testing.T) {
+	m, srv := newFakeRedisMeta(t)
+	const sid = uint64(71)
+	ssid := seedFakeRedisSession(t, m, sid, `{"local":true}`)
+	expiry := time.Now().Add(-time.Minute).Unix()
+	setFakeSessionScore(t, m, ssid, expiry)
+	if err := m.rdb.Set(Background(), m.sessionGenKey(sid), newRedisSessionGen(expiry), time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	const ino Ino = 123
+	lk := m.flockKey(ino)
+	if err := m.rdb.HSet(Background(), lk, ssid+"_1", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.SAdd(Background(), m.lockedKey(sid), lk).Err(); err != nil {
+		t.Fatal(err)
+	}
+	srv.db.mu.Lock()
+	srv.watched = nil
+	var injected bool
+	srv.db.onCmd = func(args []string) {
+		if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == lk {
+			injected = true
+			// Simulate another mount reusing the sid before EXEC.
+			srv.zsetLocked(m.allSessions())[ssid] = float64(time.Now().Add(time.Hour).Unix())
+			srv.touchLocked(m.allSessions())
+			srv.hashLocked(m.sessionInfos())[ssid] = `{"remote":true}`
+			srv.touchLocked(m.sessionInfos())
+		}
+	}
+	srv.db.mu.Unlock()
+	if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+		t.Fatal(err)
+	}
+	if !injected {
+		t.Fatal("refresh injection did not run")
+	}
+	if v, err := m.rdb.HGet(Background(), lk, ssid+"_1").Result(); err != nil || v != "0" {
+		t.Fatalf("reused session lock field = %q err=%v, want preserved", v, err)
+	}
+	members, err := m.rdb.SMembers(Background(), m.lockedKey(sid)).Result()
+	if err != nil || len(members) != 1 || members[0] != lk {
+		t.Fatalf("reused session locked index = %v err=%v, want [%s] preserved", members, err, lk)
+	}
 }

@@ -2996,7 +2996,11 @@ type redisPipeliner interface {
 }
 
 func (m *redisMeta) sessionGenTrusted(s redisSessionSnapshot) bool {
-	if !s.hasGen || !s.hasScore {
+	// A generation outlives its expiry. Even an exact score match cannot
+	// fence an older client renewing an expired SID without updating the
+	// generation. Watch shared state for stale cleanup, keeping the fast
+	// per-SID path for normal live self-close.
+	if !s.hasGen || !s.hasScore || s.score <= float64(time.Now().Unix()) {
 		return false
 	}
 	parts := bytes.Split(s.gen, []byte("-"))

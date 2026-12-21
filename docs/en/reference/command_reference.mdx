@@ -388,6 +388,8 @@ juicefs fsck redis://localhost
 
 If a client can no longer determine whether a counter update committed, it saves the delta in an XFD record. The `stats_recalibration_pending` gauge counts these records across all pages of the latest completed scan. Logs show at most ten examples per scan.
 
+Each client also increments its gauge when it creates a record. Only the client that completes a scan refreshes its count and `stats_recalibration_last_scan_timestamp_seconds`. For alerts, use the most recent successful scan per volume. Ignore stale samples and zero timestamps and avoid summing counts across clients.
+
 Stop writers, drain pending client updates and back up metadata. Then run a complete recount on the affected volume.
 
 ```shell

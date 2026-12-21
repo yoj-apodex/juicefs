@@ -385,6 +385,8 @@ juicefs fsck redis://localhost
 
 当客户端无法确认某次计数更新是否已经提交时，会将增量保存为 XFD 记录。`stats_recalibration_pending` 指标统计最近一次完整扫描中所有分页的待处理记录，日志每次最多展示 10 条样本。
 
+客户端写入新记录时也会递增本地指标。只有完成扫描的客户端会刷新本地总数和 `stats_recalibration_last_scan_timestamp_seconds`。告警应按卷选用最近一次成功扫描的结果，忽略时间戳为零或已过期的样本，不要跨客户端求和。
+
 暂停写入，等待客户端刷完待提交的更新，并备份元数据。然后对受影响的卷执行完整统计。
 
 ```shell

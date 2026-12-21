@@ -114,7 +114,9 @@ type kvMeta struct {
 	statsInodesPending        int64
 	statsInodesToken          int64
 	statsInodesMaybeCommitted bool
-	statsLocalSid             uint64 // isolated ack-key namespace for record=false sessions
+	statsLocalSid             uint64 // process-private ACK namespace for local or inherited sessions
+	statsOwnerOnce            sync.Once
+	inheritedSID              atomic.Bool
 
 	// cleanupStatsAck is single-flight per process and across mounts via a
 	// lease key; cursors are persisted in XFK keys so cleanup leadership can
@@ -148,7 +150,7 @@ func newKVMeta(driver, addr string, conf *Config) (Meta, error) {
 	m := &kvMeta{
 		baseMeta:      newBaseMeta(addr, conf),
 		client:        client,
-		statsLocalSid: uint64(newStatsFlushToken()) | (1 << 63), // high bit marks record=false namespace
+		statsLocalSid: rand.Uint64() | (1 << 63),
 	}
 	m.en = m
 	return m, nil
@@ -255,7 +257,7 @@ All keys:
   XFEttttttttssssssss stats tombstone expiry index
   XFK...             stats ack cleanup cursor / cleanup lease
   XFL<name><sid>     recorded-session stats ack key
-  XFM<name><sid>     local (record=false) session stats ack key
+  XFM<name><sid>     private stats ack for local or inherited sessions
   XFD<name><sid><token> stats counter delta awaiting manual recalibration
 */
 
@@ -737,14 +739,14 @@ var statsCalibrationHook = func(name string, err error) {}
 // through doRefreshSession while a pending retry is still in flight.
 func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
 	if m.isLocalStatsSid(sid) {
-		// record=false sessions have no SE row or tombstone, so their ack keys
+		// Private ACKs have no dedicated SE row or tombstone, so their keys
 		// live in a separate prefix that cleanup can age out by itself.
 		return m.fmtKey("XFM", name, sid)
 	}
 	return m.fmtKey("XFL", name, sid)
 }
 
-// isLocalStatsSid reports whether sid is this process's record=false
+// isLocalStatsSid reports whether sid is this process's private ACK
 // namespace. Recorded sids come from _JFS_META_SID and may use any uint64
 // value, including bit 63, so equality is used instead of a sentinel bit.
 func (m *kvMeta) isLocalStatsSid(sid uint64) bool {
@@ -867,7 +869,7 @@ func (m *kvMeta) statsAckTombstoneKey(sid uint64) []byte {
 }
 
 func (m *kvMeta) statsAckSid() uint64 {
-	if m.sid > 0 && !m.localStatsSession.Load() {
+	if m.sid > 0 && !m.localStatsSession.Load() && !m.inheritedSID.Load() {
 		return m.sid
 	}
 	return m.statsLocalSid
@@ -900,6 +902,13 @@ func (m *kvMeta) deleteStatsAckEpoch(deadline time.Time, epoch uint64) error {
 	defer ctx.Cancel()
 	return m.txn(ctx, func(tx *kvTxn) error {
 		if m.sessionEpoch.Load() != epoch {
+			return nil
+		}
+		if m.isLocalStatsSid(sid) {
+			// Private ACKs have no shared reclaim marker. Never remove another
+			// process's evidence when a replacement closes first.
+			tx.delete(m.statsAckKey(sid, usedSpace))
+			tx.delete(m.statsAckKey(sid, totalInodes))
 			return nil
 		}
 		if m.sid > 0 && !m.localStatsSession.Load() && len(tx.get(m.sessionKey(m.sid))) > 0 {
@@ -1344,7 +1353,7 @@ func (m *kvMeta) processTombstoneBatch(ctx Context, keys []string, cutoff, now i
 				continue
 			}
 			if m.isLocalStatsSid(sid) {
-				// Local (record=false) acks live in XFM, not this namespace.
+				// Private acks live in XFM, not this namespace.
 				continue
 			}
 			metas = append(metas, xfeMeta{
@@ -1795,6 +1804,17 @@ func (m *kvMeta) doNewSession(sinfo []byte, update bool) error {
 	if err != nil {
 		return fmt.Errorf("new session: %s", err)
 	}
+	// A replacement mount may overlap its predecessor and must not
+	// overwrite its last ACK. Reuse XFM's independently aged evidence.
+	// Keep the same namespace if this Meta is reopened with pending work.
+	m.statsOwnerOnce.Do(func() {
+		if update {
+			if m.statsLocalSid == 0 {
+				m.statsLocalSid = rand.Uint64() | (1 << 63)
+			}
+			m.inheritedSID.Store(true)
+		}
+	})
 	if sinfo != nil {
 		m.sessionJSON.Store(append([]byte(nil), sinfo...))
 	}
@@ -1844,11 +1864,15 @@ func (m *kvMeta) doRefreshSession() error {
 	defer m.unlockStats()
 	ctx := WrapWithTimeout(parent, statsFlushTimeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
 	err = m.txn(ctx, func(tx *kvTxn) error {
-		tombRaw = tx.get(m.statsAckTombstoneKey(m.sid))
-		spaceAck = tx.get(m.statsAckKey(m.sid, usedSpace))
-		inodesAck = tx.get(m.statsAckKey(m.sid, totalInodes))
+		sid := m.statsAckSid()
+		spaceAck = tx.get(m.statsAckKey(sid, usedSpace))
+		inodesAck = tx.get(m.statsAckKey(sid, totalInodes))
 		tx.set(m.sessionKey(m.sid), m.packInt64(m.expireTime()))
 		tx.set(m.sessionInfoKey(m.sid), m.currentSessionInfo())
+		if m.isLocalStatsSid(sid) {
+			return nil
+		}
+		tombRaw = tx.get(m.statsAckTombstoneKey(m.sid))
 		if _, _, _, _, reclaim := parseStatsReclaim(tombRaw); reclaim {
 			if ts, ok := parseTombstoneTime(tombRaw); ok {
 				tx.delete(m.statsTombstoneExpiryKey(ts, m.sid))
@@ -2634,7 +2658,11 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value int64, tokenp 
 		// If the ack was already reclaimed after an ambiguous commit, its
 		// token is recorded in the reclaim marker; treat it as applied.
 		if len(ack) == 0 && sid > 0 {
-			if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tx.get(m.statsAckTombstoneKey(sid))); ok {
+			var tomb []byte
+			if !m.isLocalStatsSid(sid) {
+				tomb = tx.get(m.statsAckTombstoneKey(sid))
+			}
+			if _, mask, spaceToken, inodesToken, ok := parseStatsReclaim(tomb); ok {
 				bit, reclaimedToken := 2, inodesToken
 				if name == usedSpace {
 					bit, reclaimedToken = 1, spaceToken
@@ -2746,6 +2774,11 @@ func (m *kvMeta) doGetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno {
 		val := tx.get(m.inodeKey(inode))
 		if val == nil {
 			return syscall.ENOENT
+		}
+		// Attr.Unmarshal requires the fixed fields through Rdev. Reject a
+		// truncated record before decoding or reusing an earlier scan result.
+		if len(val) < 63 {
+			return syscall.EIO
 		}
 		m.parseAttr(val, attr)
 		return nil
@@ -4108,6 +4141,12 @@ func (m *kvMeta) doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*Entry
 }
 
 func (m *kvMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, length uint64) error) error {
+	return m.scanSustainedInodes(ctx, false, fn)
+}
+
+// Quota scans race ordinary unlink. An offline volume recount instead needs
+// every entry before it may replace counters and acknowledge calibrations.
+func (m *kvMeta) scanSustainedInodes(ctx Context, strict bool, fn func(uid, gid uint32, length uint64) error) error {
 	vals, err := m.scanKeys(ctx, m.fmtKey("SS"))
 	if err != nil {
 		return err
@@ -4116,12 +4155,18 @@ func (m *kvMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, len
 	for _, k := range vals {
 		b := utils.FromBuffer(k[2:])
 		if b.Len() != 16 {
+			if strict {
+				return fmt.Errorf("invalid sustained key %x", k)
+			}
 			logger.Warnf("Invalid sustainedKey: %v", k)
 			continue
 		}
 		_ = b.Get64()
 		inode := m.decodeInode(b.Get(8))
 		if eno := m.doGetAttr(ctx, inode, &attr); eno != 0 {
+			if strict {
+				return fmt.Errorf("get attr of sustained inode %d: %w", inode, eno)
+			}
 			logger.Warnf("Get attr of sustained inode %d: %s", inode, eno)
 			continue
 		}
@@ -5175,7 +5220,7 @@ func (m *kvMeta) doSyncVolumeStat(ctx Context, used, inodes int64) error {
 	if m.conf.ReadOnly {
 		return syscall.EROFS
 	}
-	if err := m.doScanSustainedInodes(ctx, func(uid, gid uint32, length uint64) error {
+	if err := m.scanSustainedInodes(ctx, true, func(uid, gid uint32, length uint64) error {
 		used += align4K(length)
 		inodes++
 		return nil
@@ -5183,11 +5228,11 @@ func (m *kvMeta) doSyncVolumeStat(ctx Context, used, inodes int64) error {
 		return err
 	}
 	logger.Debugf("Used space: %s, inodes: %d", humanize.IBytes(uint64(used)), inodes)
-	err := m.setValue(m.counterKey(totalInodes), packCounter(inodes))
-	if err != nil {
-		return fmt.Errorf("set total inodes: %w", err)
-	}
-	return m.setValue(m.counterKey(usedSpace), packCounter(used))
+	return m.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.counterKey(totalInodes), packCounter(inodes))
+		tx.set(m.counterKey(usedSpace), packCounter(used))
+		return nil
+	})
 }
 
 func (m *kvMeta) doFlushQuotas(ctx Context, quotas []*iQuota) error {

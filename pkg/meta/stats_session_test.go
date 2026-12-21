@@ -1,0 +1,226 @@
+/*
+ * JuiceFS, Copyright 2026 Juicedata, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package meta
+
+import (
+	"context"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestStatsFlushOverlappingSessionRetry(t *testing.T) {
+	_, a := newStatsFlushTestMeta(t, DefaultConf())
+	a.sid = 42
+	if err := a.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatal(err)
+	}
+	mem := a.client
+	a.client = &uncertainClient{tkvClient: mem, memClient: mem}
+	a.updateStats(4096, 0)
+	a.doFlushStats()
+	if !a.statsSpaceMaybeCommitted {
+		t.Fatal("missing ambiguity")
+	}
+	b := &kvMeta{baseMeta: newBaseMeta("memkv", DefaultConf()), client: mem}
+	b.en = b
+	b.sid = 42
+	if _, err := b.Load(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.doNewSession([]byte("{\"ProcessID\":42}"), true); err != nil {
+		t.Fatal(err)
+	}
+	b.updateStats(8192, 0)
+	b.doFlushStats()
+	if b.statsAckSid() == a.statsAckSid() {
+		t.Fatal("replacement reused predecessor ACK namespace")
+	}
+	if err := b.CloseSession(); err != nil {
+		t.Fatal(err)
+	}
+	a.doFlushStats()
+	if n, err := a.getCounter(usedSpace); err != nil || n != 12288 {
+		t.Fatalf("got %d, want 12288, err=%v", n, err)
+	}
+}
+
+type staleCleanupGate struct {
+	tkvClient
+	started, release chan struct{}
+}
+
+func (g *staleCleanupGate) txn(ctx context.Context, f func(*kvTxn) error, i int) error {
+	blocked := false
+	err := g.tkvClient.txn(ctx, func(tx *kvTxn) error {
+		err := f(tx)
+		for k := range tx.kvtxn.(*memTxn).buffer {
+			if len(k) == 18 && k[:2] == "SS" {
+				blocked = true
+			}
+		}
+		return err
+	}, i)
+	if blocked && err == nil {
+		close(g.started)
+		<-g.release
+	}
+	return err
+}
+
+func TestStatsFlushCloseWaitsForStaleCleanup(t *testing.T) {
+	_, m := newStatsFlushTestMeta(t, DefaultConf())
+	const ino Ino = 12345
+	const sid uint64 = 888
+	if err := m.txn(Background(), func(tx *kvTxn) error {
+		tx.set(m.sessionKey(sid), m.packInt64(time.Now().Unix()-300))
+		tx.set(m.sessionInfoKey(sid), []byte("{}"))
+		tx.set(m.inodeKey(ino), m.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 8192, Nlink: 1}))
+		tx.set(m.sustainedKey(sid, ino), []byte{1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g := &staleCleanupGate{m.client, make(chan struct{}), make(chan struct{})}
+	m.client = g
+	if err := m.NewSession(true); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { m.CleanStaleSessions(m.getSessCtx()); close(done) }()
+	select {
+	case <-g.started:
+	case <-time.After(time.Second):
+		t.Fatal("missing deletion")
+	}
+	time.AfterFunc(150*time.Millisecond, func() { close(g.release) })
+	start := time.Now()
+	err := m.CloseSession()
+	elapsed := time.Since(start)
+	<-done
+	n, _ := m.getCounter(usedSpace)
+	in, _ := m.getCounter(totalInodes)
+	if err != nil || n != -8192 || in != -1 {
+		t.Fatalf("Close %s err=%v db=%d/%d pending=%d/%d", elapsed, err, n, in, m.newSpace, m.newInodes)
+	}
+}
+
+type attrReadErrorClient struct {
+	tkvClient
+	key string
+}
+
+func (c *attrReadErrorClient) simpleTxn(ctx context.Context, fn func(*kvTxn) error, retry int) error {
+	return c.tkvClient.simpleTxn(ctx, func(tx *kvTxn) error {
+		err := fn(tx)
+		if _, ok := tx.kvtxn.(*memTxn).observed[c.key]; ok {
+			return syscall.EIO
+		}
+		return err
+	}, retry)
+}
+
+func TestStatsFlushCalibrationRepairReadError(t *testing.T) {
+	_, m := newStatsFlushTestMeta(t, DefaultConf())
+	const ino = Ino(889)
+	first := m.statsCalibrationKey(1, usedSpace, 1)
+	if err := m.txn(Background(), func(tx *kvTxn) error {
+		tx.set(first, packStatsCalibration(8192, 1, 1))
+		tx.set(m.sustainedKey(888, ino), []byte{1})
+		tx.set(m.inodeKey(ino), m.marshal(&Attr{Typ: TypeFile, Length: 8192}))
+		tx.set(m.counterKey(usedSpace), packCounter(8192))
+		tx.set(m.counterKey(totalInodes), packCounter(1))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mem := m.client
+	m.client = &attrReadErrorClient{m.client, string(m.inodeKey(ino))}
+	opt := &CheckOpt{Repair: true, Recursive: true, SyncDirStat: true, Slices: map[Ino][]Slice{}, ShowProgress: func(int) {}}
+	checkFailure := func() {
+		t.Helper()
+		if err := m.Check(Background(), "/", opt); err == nil {
+			t.Fatal("incomplete recount succeeded")
+		}
+		if v, err := m.get(first); err != nil || len(v) == 0 {
+			t.Fatalf("missing calibration: %v", err)
+		}
+		for name, want := range map[string]int64{usedSpace: 8192, totalInodes: 1} {
+			if n, err := m.getCounter(name); err != nil || n != want {
+				t.Fatalf("%s=%d err=%v, want %d", name, n, err, want)
+			}
+		}
+	}
+	checkFailure()
+	m.client = mem
+	bad := []byte("SSinvalid")
+	if err := m.setValue(bad, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	checkFailure()
+	if err := m.deleteKeys(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.setValue(m.inodeKey(ino), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	checkFailure()
+	if err := m.setValue(m.inodeKey(ino), m.marshal(&Attr{Typ: TypeFile, Length: 8192})); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Check(Background(), "/", opt); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := m.get(first); err != nil || len(v) != 0 {
+		t.Fatalf("calibration remains after retry: %x err=%v", v, err)
+	}
+
+}
+
+func TestStatsFlushCloseRetainsAckAfterUncertainRound(t *testing.T) {
+	_, m := newStatsFlushTestMeta(t, DefaultConf())
+	m.sid = 88
+	if err := m.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatal(err)
+	}
+	m.updateStats(4096, 1)
+	m.statsInodesPending = 1
+	m.statsInodesToken = expiredStatsToken(t)
+	m.statsInodesMaybeCommitted = true
+	if err := m.CloseSession(); err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := m.scanKeys(Background(), []byte("XFD")); err != nil || len(keys) != 1 {
+		t.Fatalf("XFD=%v err=%v", keys, err)
+	}
+	if ack, err := m.get(m.statsAckKey(m.sid, usedSpace)); err != nil || len(ack) == 0 {
+		t.Fatalf("lost ack after uncertain flush: %v err=%v", ack, err)
+	}
+}
+
+func TestStatsFlushCalibrationPartialRepairPreservesCounters(t *testing.T) {
+	_, m := newStatsFlushTestMeta(t, DefaultConf())
+	if err := m.setValue(m.counterKey(usedSpace), packCounter(8192)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Check(Background(), "/", &CheckOpt{Repair: true, SyncDirStat: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := m.getCounter(usedSpace); err != nil || n != 8192 {
+		t.Fatalf("nonrecursive repair changed usage: %d err=%v", n, err)
+	}
+}

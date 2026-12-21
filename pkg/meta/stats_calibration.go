@@ -105,6 +105,9 @@ func (m *kvMeta) refreshStatsCalibrationPending(ctx Context) error {
 	if m.statsRecalibrationPendingG != nil {
 		m.statsRecalibrationPendingG.Set(float64(n))
 	}
+	if m.statsRecalibrationScanG != nil {
+		m.statsRecalibrationScanG.SetToCurrentTime()
+	}
 	if n > 0 {
 		logger.Errorf("%d pending stats recalibrations (up to 10 shown). Quiesce writers and run `juicefs fsck META-URL --path / --recursive --repair --sync-dir-stat`", n)
 	}

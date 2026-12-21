@@ -154,6 +154,9 @@ func TestStatsFlushCalibrationPages(t *testing.T) {
 	if err := m.refreshStatsCalibrationPending(Background()); err != nil {
 		t.Fatal(err)
 	}
+	if got := testutil.ToFloat64(m.statsRecalibrationScanG); got <= 0 {
+		t.Fatal("successful scan missing timestamp")
+	}
 	if got := testutil.ToFloat64(m.statsRecalibrationPendingG); got != total {
 		t.Fatalf("gauge = %v, want %d", got, total)
 	}

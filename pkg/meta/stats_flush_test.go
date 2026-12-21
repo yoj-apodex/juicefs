@@ -627,8 +627,9 @@ func TestStatsFlushCloseDrainsAfterPendingSuccess(t *testing.T) {
 func TestStatsFlushAckReclaimedDoesNotDoubleCount(t *testing.T) {
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
+	// Exercise XFL reclaim for the original owner. A replacement uses XFM.
 	km.sid = 55
-	if err := km.doNewSession([]byte("{}"), true); err != nil {
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
 		t.Fatalf("new session: %s", err)
 	}
 	km.updateStats(4096, 0)
@@ -3661,8 +3662,9 @@ func (c *failOnceStatsFlushClient) txn(ctx context.Context, fn func(*kvTxn) erro
 func TestStatsFlushStaleCleanupPreservesReclaimMarker(t *testing.T) {
 	conf := DefaultConf()
 	_, km := newStatsFlushTestMeta(t, conf)
+	// Exercise XFL reclaim for the original owner. A replacement uses XFM.
 	km.sid = 55
-	if err := km.doNewSession([]byte("{}"), true); err != nil {
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
 		t.Fatalf("new session: %s", err)
 	}
 	km.updateStats(4096, 0)

@@ -336,6 +336,7 @@ type baseMeta struct {
 	// statsRecalibrationPendingG counts durable pending recalibration records
 	// written when an unconfirmed stats delta loses its dedup evidence.
 	statsRecalibrationPendingG prometheus.Gauge
+	statsRecalibrationScanG    prometheus.Gauge
 	txDist                     prometheus.Histogram
 	txRestart                  *prometheus.CounterVec
 	opDist                     prometheus.Histogram
@@ -409,6 +410,10 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		totalInodesG: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "total_inodes",
 			Help: "Total number of inodes.",
+		}),
+		statsRecalibrationScanG: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "stats_recalibration_last_scan_timestamp_seconds",
+			Help: "Unix time of the last successful complete scan for pending stats recalibrations on this client.",
 		}),
 		statsRecalibrationPendingG: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "stats_recalibration_pending",
@@ -561,7 +566,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(m.usedInodesG)
 	reg.MustRegister(m.totalSpaceG)
 	reg.MustRegister(m.totalInodesG)
-	reg.MustRegister(m.statsRecalibrationPendingG)
+	reg.MustRegister(m.statsRecalibrationPendingG, m.statsRecalibrationScanG)
 	reg.MustRegister(m.dirQuotaMaxSpaceG)
 	reg.MustRegister(m.dirQuotaMaxInodesG)
 	reg.MustRegister(m.dirQuotaUsedSpaceG)
@@ -1067,13 +1072,35 @@ func (m *baseMeta) refresh(ctx Context) {
 		}
 		if ok, err := m.en.setIfSmall("lastCleanupSessions", time.Now().Unix(), int64((m.conf.Heartbeat * 9 / 10).Seconds())); err != nil {
 			logger.Warnf("checking counter lastCleanupSessions: %s", err)
-		} else if ok {
-			go m.CleanStaleSessions(ctx)
+		} else if ok && m.registerSessionCleanup(ctx) {
+			go m.cleanStaleSessions(ctx)
 		}
 	}
 }
 
+// Register before spawning. CloseSession closes admission under the same
+// lock, so even a delayed goroutine is included in the final drain.
+func (m *baseMeta) registerSessionCleanup(ctx Context) bool {
+	m.sessCtxMu.RLock()
+	defer m.sessCtxMu.RUnlock()
+	if ctx.Canceled() || m.umounting.Load() {
+		return false
+	}
+	m.sessWG.Add(1)
+	return true
+}
+
 func (m *baseMeta) CleanStaleSessions(ctx Context) {
+	if m.registerSessionCleanup(ctx) {
+		m.cleanStaleSessions(ctx)
+	}
+}
+
+func (m *baseMeta) cleanStaleSessions(ctx Context) {
+	defer m.sessWG.Done()
+	if ctx.Canceled() {
+		return
+	}
 	sids, err := m.en.doFindStaleSessions(1000)
 	if err != nil {
 		logger.Warnf("scan stale sessions: %s", err)
@@ -1111,7 +1138,9 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 
 func (m *baseMeta) CloseSession() error {
 	deadline := time.Now().Add(statsFlushShutdownBudget)
+	m.sessCtxMu.Lock()
 	m.umounting.Store(true)
+	m.sessCtxMu.Unlock()
 	if ctx := m.getSessCtx(); ctx != nil {
 		ctx.Cancel()
 	}
@@ -1178,12 +1207,14 @@ func (m *baseMeta) CloseSession() error {
 	// Cleanup can release sustained inodes and emit new stats/quota deltas;
 	// flush again so those deltas are not left only in memory.
 	if cleaned {
-		flushErr = m.flushSessionBefore(deadline)
-		if flushErr != nil {
-			logger.Warnf("flush session %d after cleanup: %s", m.sid, flushErr)
+		if e := m.flushSessionBefore(deadline); e != nil {
+			logger.Warnf("flush session %d after cleanup: %s", m.sid, e)
+			if flushErr == nil {
+				flushErr = e
+			}
 		}
 	}
-	m.sessWG.WaitBefore(deadline, "wait for session workers")
+	m.sessWG.WaitBefore(deadline, "wait for session workers including stale cleanup (late stats may be unflushed)")
 	// Workers may emit stats deltas while exiting; flush those too.
 	if rem := time.Until(deadline); rem > 0 {
 		if err := m.flushSessionBefore(deadline); err != nil {
@@ -1217,6 +1248,9 @@ func (m *baseMeta) CloseSession() error {
 		}
 	}
 	m.stopDeleteSliceTasksBefore(deadline)
+	if flushErr != nil {
+		logger.Warnf("close session %d retaining stats ACKs after flush error: %s", m.sid, flushErr)
+	}
 	logger.Infof("close session %d: %v", m.sid, err)
 	return err
 }
@@ -2846,9 +2880,9 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	defer progress.Done()
 	nodeBar := progress.AddCountBar("Checked nodes", 0)
 
-	var hasError bool
+	var hasError atomic.Bool
 	var walkError bool
-	needSyncVolumeStat := fpath == "/" && opt.Repair && opt.SyncDirStat
+	needSyncVolumeStat := fpath == "/" && opt.Recursive && opt.Repair && opt.SyncDirStat
 	seen := make(map[Ino]bool)
 	var volumeUsed, volumeInodes int64
 	recordStat := func(ino Ino, attr *Attr) {
@@ -2961,7 +2995,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 						continue
 					}
 					if st != 0 {
-						hasError = true
+						hasError.Store(true)
 						logger.Errorf("Count nlink for inode %d: %s", inode, st)
 						continue
 					}
@@ -2989,12 +3023,12 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 						if st1 := m.en.doRepair(ctx, inode, attr); st1 == 0 || st1 == syscall.ENOENT {
 							logger.Debugf("Path %s (inode %d) is successfully repaired", path, inode)
 						} else {
-							hasError = true
+							hasError.Store(true)
 							logger.Errorf("Repair path %s inode %d: %s", path, inode, st1)
 						}
 					} else {
 						logger.Warnf("Path %s (inode %d) can be repaired, please re-run with '--path %s --repair' to fix it", path, inode, path)
-						hasError = true
+						hasError.Store(true)
 					}
 				}
 
@@ -3004,7 +3038,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 						continue
 					}
 					if st != 0 {
-						hasError = true
+						hasError.Store(true)
 						logger.Errorf("get dir stat for inode %d: %v", inode, st)
 						continue
 					}
@@ -3016,7 +3050,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 					if !opt.Repair && opt.SyncDirStat {
 						s, st := m.calcDirStat(ctx, inode)
 						if st != 0 {
-							hasError = true
+							hasError.Store(true)
 							logger.Errorf("calc dir stat for inode %d: %v", inode, st)
 							continue
 						}
@@ -3031,13 +3065,13 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 							if _, st := m.en.doSyncDirStat(ctx, inode); st == 0 || st == syscall.ENOENT {
 								logger.Debugf("Stat of path %s (inode %d) is successfully synced", path, inode)
 							} else {
-								hasError = true
+								hasError.Store(true)
 								logger.Errorf("Sync stat of path %s inode %d: %s", path, inode, st)
 							}
 						}
 					} else if statBroken {
 						logger.Warnf("Stat of path %s (inode %d) should be synced, please re-run with '--path %s --repair --sync-dir-stat' to fix it", path, inode, path)
-						hasError = true
+						hasError.Store(true)
 					}
 				}
 				nodeBar.Increment()
@@ -3045,13 +3079,13 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		}()
 	}
 	wg.Wait()
-	if needSyncVolumeStat && !walkError {
+	if needSyncVolumeStat && !walkError && !hasError.Load() {
 		if err := m.syncVolumeStat(ctx, volumeUsed, volumeInodes); err != nil {
 			logger.Errorf("Sync used space: %s", err)
-			hasError = true
+			hasError.Store(true)
 		}
 	}
-	if hasError || walkError {
+	if hasError.Load() || walkError {
 		return errors.New("some errors occurred, please check the log of fsck")
 	}
 
