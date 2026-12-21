@@ -567,6 +567,17 @@ func (m *dbMeta) doDeleteSlice(id uint64, size uint32) error {
 	})
 }
 
+func lockSessionGate(s *xorm.Session) error {
+	ok, err := s.ForUpdate().Get(&setting{Name: "format"})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("format setting missing")
+	}
+	return nil
+}
+
 func (m *dbMeta) syncTable(beans ...interface{}) error {
 	err := m.db.Sync2(beans...)
 	if err != nil && strings.Contains(err.Error(), "Duplicate key") {
@@ -792,6 +803,9 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 		beans := session2{Sid: m.sid, Expire: m.expireTime(), Info: sinfo}
 		if update {
 			err = m.txn(func(s *xorm.Session) error {
+				if err := lockSessionGate(s); err != nil {
+					return err
+				}
 				var n int64
 				n, err = s.Cols("expire", "info").Update(&beans, &session2{Sid: beans.Sid})
 				if err == nil && n == 0 {
@@ -809,6 +823,9 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 			return err
 		} else {
 			if err = m.txn(func(s *xorm.Session) error {
+				if err := lockSessionGate(s); err != nil {
+					return err
+				}
 				if err := mustInsert(s, &beans); err != nil {
 					return err
 				}
@@ -3320,6 +3337,13 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		if !epochOK() {
 			return true, nil
 		}
+		if !hasInitial {
+			// Serialize absent-row cleanup with concurrent session creation
+			// (PostgreSQL READ COMMITTED does not lock a missing row).
+			if err := lockSessionGate(s); err != nil {
+				return false, err
+			}
+		}
 		q := s
 		if forUpdate {
 			q = s.ForUpdate()
@@ -3481,7 +3505,9 @@ func (m *dbMeta) doRefreshSession() error {
 		n, err := ses.Cols("Expire").Update(&session2{Expire: m.expireTime()}, &session2{Sid: m.sid})
 		if err == nil && n == 0 {
 			logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
-			err = mustInsert(ses, &session2{m.sid, m.expireTime(), m.currentSessionInfo()})
+			if err = lockSessionGate(ses); err == nil {
+				err = mustInsert(ses, &session2{m.sid, m.expireTime(), m.currentSessionInfo()})
+			}
 		}
 		return err
 	})
