@@ -381,6 +381,18 @@ juicefs fsck redis://localhost
 |`--sync-dir-stat` <VersionAdd>1.1</VersionAdd>|同步所有目录的状态，即使他们没有损坏 (注意：巨大的文件树可能会花费很长时间) (默认：false)|
 |`--repair-dir-mode value` <VersionAdd>1.4</VersionAdd>|修复目录时使用的权限模式，八进制格式（默认值："0755"）|
 
+#### 校准 TKV 卷用量计数器
+
+当客户端无法确认某次计数更新是否已经提交时，会将增量保存为 XFD 记录。`stats_recalibration_pending` 指标统计最近一次完整扫描中所有分页的待处理记录，日志每次最多展示 10 条样本。
+
+暂停写入，等待客户端刷完待提交的更新，并备份元数据。然后对受影响的卷执行完整统计。
+
+```shell
+juicefs fsck META-URL --path / --recursive --repair --sync-dir-stat
+```
+
+元数据重新统计成功后，系统只清除格式已知且键和值均与遍历前快照一致的 XFD 记录。新增、发生变化或格式未知的记录会保留。请检查下一次扫描结果，在恢复写入前排查剩余错误。计数更新可能已提交，请勿手动叠加记录中的增量。
+
 ### `juicefs restore` <VersionAdd>1.1</VersionAdd> {#restore}
 
 重新构建回收站文件的树结构，并将它们放回原始目录。如果需要恢复文件存在命名冲突，程序会直接跳过，不会覆盖新创建的文件（注意日志中会有提示）。

@@ -384,6 +384,18 @@ juicefs fsck redis://localhost
 |`--sync-dir-stat` <VersionAdd>1.1</VersionAdd> |sync stat of all directories, even if they are existed and not broken (NOTE: it may take a long time for huge trees) (default: false)|
 |`--repair-dir-mode value` <VersionAdd>1.4</VersionAdd> |permission mode for repaired directories in octal format (default: "0755")|
 
+#### Recalibrate TKV usage counters
+
+If a client can no longer determine whether a counter update committed, it saves the delta in an XFD record. The `stats_recalibration_pending` gauge counts these records across all pages of the latest completed scan. Logs show at most ten examples per scan.
+
+Stop writers, drain pending client updates and back up metadata. Then run a complete recount on the affected volume.
+
+```shell
+juicefs fsck META-URL --path / --recursive --repair --sync-dir-stat
+```
+
+A successful metadata recount removes recognized XFD records whose keys and values match the snapshot taken before the walk. New, modified or unknown records remain pending. Check the next scan for outstanding records. Investigate any remaining errors before resuming writes. Never add a recorded delta manually, since it may already have committed.
+
 ### `juicefs restore` <VersionAdd>1.1</VersionAdd> {#restore}
 
 Rebuild the tree structure for trash files, and put them back to original directories.
