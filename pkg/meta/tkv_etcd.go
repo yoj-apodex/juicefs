@@ -99,8 +99,9 @@ func (tx *etcdTxn) gets(keys ...[]byte) [][]byte {
 			values[i] = v
 			continue
 		}
-		values[i] = rs[k]
-		if len(values[i]) == 0 {
+		var found bool
+		values[i], found = rs[k]
+		if !found {
 			tx.observed[k] = 0
 		}
 	}
@@ -108,20 +109,33 @@ func (tx *etcdTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *etcdTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
+	tx.scanLimited(begin, end, keysOnly, 0, handler)
+}
+
+func (tx *etcdTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
 	opts := []etcd.OpOption{etcd.WithRange(string(end))}
 	if keysOnly {
 		opts = append(opts, etcd.WithKeysOnly())
+	}
+	if limit > 0 {
+		opts = append(opts, etcd.WithLimit(int64(limit)))
 	}
 	resp, err := tx.kv.Get(tx.ctx, string(begin), opts...)
 	if err != nil {
 		panic(fmt.Errorf("get range [%v-%v): %s", string(begin), string(end), err))
 	}
+	var n int
 	for _, kv := range resp.Kvs {
+		if limit > 0 && n >= limit {
+			break
+		}
 		tx.observed[string(kv.Key)] = kv.ModRevision
+		n++
 		if !handler(kv.Key, kv.Value) {
 			break
 		}
 	}
+	return n
 }
 
 func (tx *etcdTxn) exist(prefix []byte) bool {

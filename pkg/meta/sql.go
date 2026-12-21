@@ -567,6 +567,17 @@ func (m *dbMeta) doDeleteSlice(id uint64, size uint32) error {
 	})
 }
 
+func lockSessionGate(s *xorm.Session) error {
+	ok, err := s.ForUpdate().Get(&setting{Name: "format"})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("format setting missing")
+	}
+	return nil
+}
+
 func (m *dbMeta) syncTable(beans ...interface{}) error {
 	err := m.db.Sync2(beans...)
 	if err != nil && strings.Contains(err.Error(), "Duplicate key") {
@@ -791,15 +802,30 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 	for {
 		beans := session2{Sid: m.sid, Expire: m.expireTime(), Info: sinfo}
 		if update {
-			return m.txn(func(s *xorm.Session) error {
-				_, err = s.Cols("expire", "info").Update(&beans, &session2{Sid: beans.Sid})
+			err = m.txn(func(s *xorm.Session) error {
+				if err := lockSessionGate(s); err != nil {
+					return err
+				}
+				var n int64
+				n, err = s.Cols("expire", "info").Update(&beans, &session2{Sid: beans.Sid})
+				if err == nil && n == 0 {
+					logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
+					err = mustInsert(s, &beans)
+				}
 				if err == nil {
 					m.genLog(Background(), s, time.Now().UnixNano(), "NEWSESSION(%d,%d,%s)", m.sid, beans.Expire, logEncode(sinfo))
 				}
 				return err
 			})
+			if err == nil && sinfo != nil {
+				m.sessionJSON.Store(append([]byte(nil), sinfo...))
+			}
+			return err
 		} else {
 			if err = m.txn(func(s *xorm.Session) error {
+				if err := lockSessionGate(s); err != nil {
+					return err
+				}
 				if err := mustInsert(s, &beans); err != nil {
 					return err
 				}
@@ -821,6 +847,9 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 				return fmt.Errorf("insert new session %d: %s", m.sid, err)
 			}
 		}
+	}
+	if sinfo != nil {
+		m.sessionJSON.Store(append([]byte(nil), sinfo...))
 	}
 	return nil
 }
@@ -3226,9 +3255,134 @@ func (m *dbMeta) doBatchUnlink(ctx Context, parent Ino, entries []*Entry, delta 
 }
 
 func (m *dbMeta) doCleanStaleSession(sid uint64) error {
+	return m.doCleanStaleSessionInternal(sid, m.sessionEpoch.Load(), nil, sid == m.sid)
+}
+
+func (m *dbMeta) doCleanStaleSessionEpoch(sid uint64, epoch uint64) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, nil, false)
+}
+
+func (m *dbMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandoned *atomic.Bool) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, abandoned, true)
+}
+
+func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned *atomic.Bool, selfClean bool) error {
+	epochOK := func() bool {
+		if m.sessionEpoch.Load() != epoch {
+			return false
+		}
+		return abandoned == nil || !abandoned.Load()
+	}
+	if !epochOK() {
+		return nil
+	}
+	var initialSession session2
+	var hasInitial bool
+	var initialLegacy session
+	var hasLegacy, hasLegacyTable bool
+	if err := m.simpleTxn(Background(), func(ses *xorm.Session) error {
+		hasInitial, hasLegacy, hasLegacyTable = false, false, false
+		initialSession, initialLegacy = session2{}, session{}
+		cur := session2{Sid: sid}
+		ok, err := ses.Get(&cur)
+		if err != nil {
+			return err
+		}
+		if ok {
+			initialSession = cur
+			hasInitial = true
+		}
+		exists, err := ses.IsTableExist(&session{})
+		if err != nil {
+			return err
+		}
+		if exists {
+			hasLegacyTable = true
+			lrow := session{Sid: sid}
+			lok, err := ses.Get(&lrow)
+			if err != nil {
+				return err
+			}
+			if lok {
+				initialLegacy = lrow
+				hasLegacy = true
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("read session %d: %s", sid, err)
+	}
+	if (!selfClean || sid != m.sid) && hasInitial && initialSession.Expire > time.Now().Unix() {
+		return nil
+	}
+	if (!selfClean || sid != m.sid) && hasLegacy && initialLegacy.Heartbeat > time.Now().Add(-5*time.Minute).Unix() {
+		return nil
+	}
+	if selfClean && sid == m.sid {
+		own, _ := m.sessionJSON.Load().([]byte)
+		if len(own) == 0 {
+			return nil
+		}
+		if hasLegacy && initialLegacy.Heartbeat > time.Now().Add(-5*time.Minute).Unix() {
+			return nil
+		}
+		// A present row must be exactly ours; an absent row (already cleaned)
+		// still allows guarded cleanup of orphaned locks/sustained entries.
+		if hasInitial && (len(initialSession.Info) == 0 ||
+			!bytes.Equal(initialSession.Info, own) || initialSession.Expire > m.expireTime()+5) {
+			return nil
+		}
+	}
+	sessionChangedInTx := func(s *xorm.Session, forUpdate bool) (bool, error) {
+		if !epochOK() {
+			return true, nil
+		}
+		if !hasInitial {
+			// Serialize absent-row cleanup with concurrent session creation
+			// (PostgreSQL READ COMMITTED does not lock a missing row).
+			if err := lockSessionGate(s); err != nil {
+				return false, err
+			}
+		}
+		q := s
+		if forUpdate {
+			q = s.ForUpdate()
+		}
+		cur := session2{Sid: sid}
+		ok, err := q.Get(&cur)
+		if err != nil {
+			return false, err
+		}
+		if ok != hasInitial {
+			return true, nil
+		}
+		if ok && (cur.Expire != initialSession.Expire || !bytes.Equal(cur.Info, initialSession.Info)) {
+			return true, nil
+		}
+		if hasLegacyTable {
+			lcur := session{Sid: sid}
+			lok, err := q.Get(&lcur)
+			if err != nil {
+				return false, err
+			}
+			if lok != hasLegacy {
+				return true, nil
+			}
+			if lok && (lcur.Heartbeat != initialLegacy.Heartbeat || !bytes.Equal(lcur.Info, initialLegacy.Info)) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
 	var fail bool
 	// release locks
+	var changed bool
 	err := m.txn(func(s *xorm.Session) error {
+		changed = false
+		if c, err := sessionChangedInTx(s, true); err != nil || c {
+			changed = c
+			return err
+		}
 		if _, err := s.Delete(flock{Sid: sid}); err != nil {
 			return err
 		}
@@ -3237,6 +3391,9 @@ func (m *dbMeta) doCleanStaleSession(sid uint64) error {
 		}
 		return nil
 	})
+	if changed {
+		return nil
+	}
 	if err != nil {
 		logger.Warnf("Delete flock/plock with sid %d: %s", sid, err)
 		fail = true
@@ -3252,17 +3409,31 @@ func (m *dbMeta) doCleanStaleSession(sid uint64) error {
 		fail = true
 	} else {
 		for _, su := range sus {
-			if err = m.doDeleteSustainedInode(sid, su.Inode); err != nil {
+			if !epochOK() {
+				return nil
+			}
+			changed, err = m.doDeleteSustainedInodeIf(sid, su.Inode, func(s *xorm.Session) (bool, error) {
+				return sessionChangedInTx(s, true)
+			})
+			if err != nil {
 				logger.Warnf("Delete sustained inode %d of sid %d: %s", su.Inode, sid, err)
 				fail = true
+			} else if changed {
+				return nil
 			}
 		}
 	}
 
+	if !epochOK() {
+		return nil
+	}
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
 	} else {
 		return m.txn(func(s *xorm.Session) error {
+			if c, err := sessionChangedInTx(s, true); err != nil || c {
+				return err
+			}
 			var deleted bool
 			if n, err := s.Delete(&session2{Sid: sid}); err != nil {
 				return err
@@ -3334,7 +3505,9 @@ func (m *dbMeta) doRefreshSession() error {
 		n, err := ses.Cols("Expire").Update(&session2{Expire: m.expireTime()}, &session2{Sid: m.sid})
 		if err == nil && n == 0 {
 			logger.Warnf("Session %d was stale and cleaned up, but now it comes back again", m.sid)
-			err = mustInsert(ses, &session2{m.sid, m.expireTime(), m.currentSessionInfo()})
+			if err = lockSessionGate(ses); err == nil {
+				err = mustInsert(ses, &session2{m.sid, m.expireTime(), m.currentSessionInfo()})
+			}
 		}
 		return err
 	})
@@ -3371,10 +3544,24 @@ func (m *dbMeta) doScanSustainedInodes(ctx Context, fn func(uid, gid uint32, len
 }
 
 func (m *dbMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
+	_, err := m.doDeleteSustainedInodeIf(sid, inode, nil)
+	return err
+}
+
+func (m *dbMeta) doDeleteSustainedInodeIf(sid uint64, inode Ino, guard func(*xorm.Session) (bool, error)) (bool, error) {
 	var n = node{Inode: inode}
 	var newSpace int64
+	var changed bool
 	err := m.txn(func(s *xorm.Session) error {
+		changed = false
 		newSpace = 0
+		if guard != nil {
+			c, err := guard(s)
+			if err != nil || c {
+				changed = c
+				return err
+			}
+		}
 		n = node{Inode: inode}
 		ok, err := s.ForUpdate().Get(&n)
 		if err != nil {
@@ -3402,7 +3589,7 @@ func (m *dbMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
 		m.tryDeleteFileData(inode, n.Length, false)
 		m.updateUserGroupStat(Background(), n.Uid, n.Gid, newSpace, -1)
 	}
-	return err
+	return changed, err
 }
 
 func (m *dbMeta) doRead(ctx Context, inode Ino, indx uint32) ([]*slice, syscall.Errno) {

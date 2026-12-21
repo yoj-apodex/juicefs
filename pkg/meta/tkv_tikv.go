@@ -120,10 +120,11 @@ func newTikvClient(addr string) (tkvClient, error) {
 
 type tikvTxn struct {
 	*tikv.KVTxn
+	ctx context.Context
 }
 
 func (tx *tikvTxn) get(key []byte) []byte {
-	value, err := tx.Get(context.TODO(), key)
+	value, err := tikvTxnGet(tx.KVTxn, tx.ctx, key)
 	if tikverr.IsErrNotFound(err) {
 		return nil
 	}
@@ -134,7 +135,7 @@ func (tx *tikvTxn) get(key []byte) []byte {
 }
 
 func (tx *tikvTxn) gets(keys ...[]byte) [][]byte {
-	ret, err := tx.BatchGet(context.TODO(), keys)
+	ret, err := tikvTxnBatchGet(tx.KVTxn, tx.ctx, keys)
 	if err != nil {
 		panic(err)
 	}
@@ -146,18 +147,57 @@ func (tx *tikvTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *tikvTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
-	it := tx.iter(begin, end, keysOnly)
+	tx.scanLimited(begin, end, keysOnly, 0, handler)
+}
+
+const tikvDefaultScanBatch = 10240
+
+func tikvScanBatchSize(limit int) int {
+	if limit == 1 {
+		// client-go bumps a scan batch <= 1 to its DefaultScanBatchSize (256).
+		return 2
+	}
+	if limit > 1 && limit < tikvDefaultScanBatch {
+		return limit
+	}
+	return tikvDefaultScanBatch
+}
+
+var tikvIterWithBatch = func(tx *tikvTxn, begin, end []byte, keysOnly bool, batch int) kvIterator {
+	return tx.iterWithBatch(begin, end, keysOnly, batch)
+}
+
+func (tx *tikvTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
+	it := tikvIterWithBatch(tx, begin, end, keysOnly, tikvScanBatchSize(limit))
 	defer it.Close()
-	for it.Valid() && handler(it.Key(), it.Value()) {
+	var n int
+	for it.Valid() {
+		if limit > 0 && n >= limit {
+			break
+		}
+		n++
+		if !handler(it.Key(), it.Value()) {
+			break
+		}
+		if limit > 0 && n >= limit {
+			// Do not advance past the requested limit: client-go's Scanner.Next
+			// would otherwise issue a speculative Scan RPC for the next batch.
+			break
+		}
 		if err := it.Next(); err != nil {
 			panic(err)
 		}
 	}
+	return n
 }
 
 func (tx *tikvTxn) iter(begin, end []byte, keysOnly bool) kvIterator {
+	return tx.iterWithBatch(begin, end, keysOnly, tikvDefaultScanBatch)
+}
+
+func (tx *tikvTxn) iterWithBatch(begin, end []byte, keysOnly bool, batch int) kvIterator {
 	snap := tx.GetSnapshot()
-	snap.SetScanBatchSize(10240)
+	snap.SetScanBatchSize(batch)
 	snap.SetNotFillCache(true)
 	snap.SetKeyOnly(keysOnly)
 	it, err := tx.Iter(begin, end)
@@ -346,7 +386,7 @@ func (c *tikvClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 			}
 		}
 	}()
-	if err = f(&kvTxn{&tikvTxn{tx}, retry}); err != nil {
+	if err = f(&kvTxn{&tikvTxn{tx, ctx}, retry}); err != nil {
 		return err
 	}
 	if !tx.IsReadOnly() {
@@ -355,13 +395,84 @@ func (c *tikvClient) simpleTxn(ctx context.Context, f func(*kvTxn) error, retry 
 	return nil
 }
 
+// isCounterTxn reports whether ctx is a stats-counter flush transaction that
+// carries an idempotency token. Those transactions use plain 2PC so a client
+// error after an ambiguous commit can be retried with the same token without
+// applying the same delta twice. Other counter transactions (nextInode,
+// nextSession, ...) have no token and keep 1PC/async commit.
+func isCounterTxn(ctx context.Context) bool {
+	name, _ := ctx.Value(txMethodKey{}).(string)
+	return strings.HasPrefix(name, "incrStatsCounter:")
+}
+
+const statsTsoMaxBackoffMs = 15000 // same as transaction.TsoMaxBackoff in client-go v2.0.7
+
+// Test seams for TiKV context/commit behavior tests.
+var (
+	tikvNewBackoffer = func(ctx context.Context, maxSleep int) *tikv.Backoffer {
+		// Match client-go's KVStore.Begin (NewBackofferWithVars with nil vars).
+		return tikv.NewBackofferWithVars(ctx, maxSleep, nil)
+	}
+	tikvGetTimestamp = func(c *tikv.KVStore, bo *tikv.Backoffer, scope string) (uint64, error) {
+		return c.GetTimestampWithRetry(bo, scope)
+	}
+	tikvBeginTxn = func(c *tikv.KVStore, opts ...tikv.TxnOption) (*tikv.KVTxn, error) {
+		return c.Begin(opts...)
+	}
+	tikvTxnGet = func(tx *tikv.KVTxn, ctx context.Context, key []byte) ([]byte, error) {
+		return tx.Get(ctx, key)
+	}
+	tikvTxnBatchGet = func(tx *tikv.KVTxn, ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+		return tx.BatchGet(ctx, keys)
+	}
+	tikvTxnIsReadOnly = func(tx *tikv.KVTxn) bool {
+		return tx.IsReadOnly()
+	}
+	tikvCommitTxn = func(tx *tikv.KVTxn, ctx context.Context) error {
+		return tx.Commit(ctx)
+	}
+)
+
+type txnCommitSetter interface {
+	SetEnable1PC(bool)
+	SetEnableAsyncCommit(bool)
+}
+
+// configureTxnCommit keeps 1PC/async commit for regular transactions.
+// Stats-counter flushes use plain 2PC because an ambiguous commit is retried
+// with the same idempotency token.
+func configureTxnCommit(tx txnCommitSetter, ctx context.Context) {
+	if !isCounterTxn(ctx) {
+		tx.SetEnable1PC(true)
+		tx.SetEnableAsyncCommit(true)
+	} else {
+		tx.SetEnable1PC(false)
+		tx.SetEnableAsyncCommit(false)
+	}
+}
+
+// begin starts a transaction using the caller's context for TSO lookup.
+// KVStore.Begin otherwise fetches the timestamp with context.Background, so a
+// caller deadline could not cancel a stalled Begin.
+func (c *tikvClient) begin(ctx context.Context, opts ...tikv.TxnOption) (*tikv.KVTxn, error) {
+	if ctx.Value(txSessionKey{}) == nil {
+		bo := tikvNewBackoffer(ctx, statsTsoMaxBackoffMs)
+		ts, err := tikvGetTimestamp(c.client, bo, oracle.GlobalTxnScope)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, tikv.WithStartTS(ts))
+	}
+	return tikvBeginTxn(c.client, opts...)
+}
+
 func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (err error) {
 	var opts []tikv.TxnOption
 	if val := ctx.Value(txSessionKey{}); val != nil {
 		opts = append(opts, tikv.WithStartTS(val.(uint64)))
 	}
 
-	tx, err := c.client.Begin(opts...)
+	tx, err := c.begin(ctx, opts...)
 	if err != nil {
 		return err
 	}
@@ -375,13 +486,12 @@ func (c *tikvClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) (
 			}
 		}
 	}()
-	if err = f(&kvTxn{&tikvTxn{tx}, retry}); err != nil {
+	if err = f(&kvTxn{&tikvTxn{tx, ctx}, retry}); err != nil {
 		return err
 	}
-	if !tx.IsReadOnly() {
-		tx.SetEnable1PC(true)
-		tx.SetEnableAsyncCommit(true)
-		err = tx.Commit(ctx)
+	if !tikvTxnIsReadOnly(tx) {
+		configureTxnCommit(tx, ctx)
+		err = tikvCommitTxn(tx, ctx)
 	}
 	return err
 }

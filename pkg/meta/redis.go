@@ -21,6 +21,7 @@ package meta
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -452,11 +453,15 @@ func (m *redisMeta) doNewSession(sinfo []byte, update bool) error {
 	_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.ZAdd(ctx, m.allSessions(), redis.Z{Score: float64(expire), Member: ssid})
 		pipe.HSet(ctx, m.sessionInfos(), ssid, sinfo)
+		pipe.Set(ctx, m.sessionGenKey(m.sid), newRedisSessionGen(expire), redisSessionGenTTL(expire))
 		m.genLog(ctx, pipe, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, expire, logEncode(sinfo))
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("new session %d: %s", m.sid, err)
+	}
+	if sinfo != nil {
+		m.sessionJSON.Store(append([]byte(nil), sinfo...))
 	}
 
 	if m.shaLookup, err = m.rdb.ScriptLoad(Background(), scriptLookup).Result(); err != nil {
@@ -796,6 +801,27 @@ func (r *redisMeta) allSessions() string {
 
 func (m *redisMeta) sessionInfos() string {
 	return m.prefix + "sessionInfos"
+}
+
+func (m *redisMeta) sessionGenKey(sid uint64) string {
+	return m.prefix + "sessionGen" + strconv.FormatUint(sid, 10)
+}
+
+var redisSessionGenSeq atomic.Uint64
+
+func newRedisSessionGen(expire ...int64) string {
+	var exp int64
+	if len(expire) > 0 {
+		exp = expire[0]
+	}
+	return fmt.Sprintf("%d-%d-%d-%d", time.Now().UnixNano(), os.Getpid(), redisSessionGenSeq.Add(1), exp)
+}
+
+func redisSessionGenTTL(expire int64) time.Duration {
+	if ttl := time.Until(time.Unix(expire, 0)) + 10*time.Minute; ttl > 0 {
+		return ttl
+	}
+	return 10 * time.Minute
 }
 
 func (m *redisMeta) sliceRefs() string {
@@ -2925,77 +2951,427 @@ func (m *redisMeta) doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*En
 }
 
 func (m *redisMeta) doCleanStaleSession(sid uint64) error {
-	var fail bool
-	// release locks
+	return m.doCleanStaleSessionInternal(sid, m.sessionEpoch.Load(), nil, sid == m.sid)
+}
+
+func (m *redisMeta) doCleanStaleSessionEpoch(sid uint64, epoch uint64) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, nil, false)
+}
+
+const redisCleanupBatchSize = 64
+
+func (m *redisMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandoned *atomic.Bool) error {
+	return m.doCleanStaleSessionInternal(sid, epoch, abandoned, true)
+}
+
+type redisSessionSnapshot struct {
+	gen         []byte
+	hasGen      bool
+	info        []byte
+	hasInfo     bool
+	score       float64
+	hasScore    bool
+	legacyScore float64
+	hasLegacy   bool
+}
+
+func (s redisSessionSnapshot) changed(cur redisSessionSnapshot) bool {
+	if s.hasGen != cur.hasGen || (s.hasGen && !bytes.Equal(s.gen, cur.gen)) {
+		return true
+	}
+	if s.hasInfo != cur.hasInfo || (s.hasInfo && !bytes.Equal(s.info, cur.info)) {
+		return true
+	}
+	if s.hasScore != cur.hasScore || (s.hasScore && s.score != cur.score) {
+		return true
+	}
+	if s.hasLegacy != cur.hasLegacy || (s.hasLegacy && s.legacyScore != cur.legacyScore) {
+		return true
+	}
+	return false
+}
+
+type redisPipeliner interface {
+	Pipelined(ctx context.Context, fn func(redis.Pipeliner) error) ([]redis.Cmder, error)
+}
+
+func (m *redisMeta) sessionGenTrusted(s redisSessionSnapshot) bool {
+	// A generation outlives its expiry. Even an exact score match cannot
+	// fence an older client renewing an expired SID without updating the
+	// generation. Watch shared state for stale cleanup, keeping the fast
+	// per-SID path for normal live self-close.
+	if !s.hasGen || !s.hasScore || s.score <= float64(time.Now().Unix()) {
+		return false
+	}
+	parts := bytes.Split(s.gen, []byte("-"))
+	if len(parts) == 4 {
+		expire, err := strconv.ParseInt(string(parts[3]), 10, 64)
+		return err == nil && expire > 0 && s.score == float64(expire)
+	}
+	if len(parts) == 3 && m.conf.Heartbeat > 0 {
+		// Compatibility with the original timestamp-only token format.
+		ns, err := strconv.ParseInt(string(parts[0]), 10, 64)
+		if err != nil || ns <= 0 {
+			return false
+		}
+		expected := float64(ns)/1e9 + (m.conf.Heartbeat * 5).Seconds()
+		diff := s.score - expected
+		return diff >= -5 && diff <= 5
+	}
+	return false
+}
+
+func (m *redisMeta) sessionGuardWatchKeys(sid uint64, initial *redisSessionSnapshot) []string {
+	keys := []string{m.sessionGenKey(sid)}
+	if initial == nil || !m.sessionGenTrusted(*initial) {
+		// Sessions written by older clients (or with a lingering generation
+		// key from an earlier mount) may have info/expiry refreshed without
+		// updating the generation key; watch only the shared keys that such
+		// a session actually uses. Pure legacy sessions only touch
+		// legacySessions, not the hot heartbeat hash/zset.
+		if initial == nil || initial.hasInfo || (!initial.hasScore && !initial.hasLegacy) {
+			keys = append(keys, m.sessionInfos())
+		}
+		if initial == nil || initial.hasScore || (!initial.hasInfo && !initial.hasLegacy) {
+			keys = append(keys, m.allSessions())
+		}
+	}
+	if initial != nil && initial.hasLegacy && m.prefix == "" {
+		keys = append(keys, legacySessions)
+	}
+	return keys
+}
+
+// readRedisSessionStateBatch reads the per-sid generation, info and expiry
+// together with optional inode values / lock owners in one round trip.
+func (m *redisMeta) readRedisSessionStateBatch(ctx Context, rds redisPipeliner, sid uint64, ssid string, inodeKeys, lockKeys []string) (
+	snap redisSessionSnapshot, inodes [][]byte, inodeExists []bool, owners [][]string, err error) {
+	inodes = make([][]byte, len(inodeKeys))
+	inodeExists = make([]bool, len(inodeKeys))
+	owners = make([][]string, len(lockKeys))
+	var genCmd, infoCmd *redis.StringCmd
+	var scoreCmd, legacyCmd *redis.FloatCmd
+	inodeCmds := make([]*redis.StringCmd, len(inodeKeys))
+	lockCmds := make([]*redis.StringSliceCmd, len(lockKeys))
+	_, perr := rds.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		genCmd = pipe.Get(ctx, m.sessionGenKey(sid))
+		infoCmd = pipe.HGet(ctx, m.sessionInfos(), ssid)
+		scoreCmd = pipe.ZScore(ctx, m.allSessions(), ssid)
+		if m.prefix == "" {
+			legacyCmd = pipe.ZScore(ctx, legacySessions, ssid)
+		}
+		for i, k := range inodeKeys {
+			inodeCmds[i] = pipe.Get(ctx, k)
+		}
+		for i, k := range lockKeys {
+			lockCmds[i] = pipe.HKeys(ctx, k)
+		}
+		return nil
+	})
+	if perr != nil && perr != redis.Nil {
+		return snap, nil, nil, nil, perr
+	}
+	if v, e := genCmd.Bytes(); e == nil {
+		snap.hasGen, snap.gen = true, v
+	} else if e != redis.Nil {
+		return snap, nil, nil, nil, e
+	}
+	if v, e := infoCmd.Bytes(); e == nil {
+		snap.hasInfo, snap.info = true, v
+	} else if e != redis.Nil {
+		return snap, nil, nil, nil, e
+	}
+	if v, e := scoreCmd.Result(); e == nil {
+		snap.hasScore, snap.score = true, v
+	} else if e != redis.Nil {
+		return snap, nil, nil, nil, e
+	}
+	if legacyCmd != nil {
+		if v, e := legacyCmd.Result(); e == nil {
+			snap.hasLegacy, snap.legacyScore = true, v
+		} else if e != redis.Nil {
+			return snap, nil, nil, nil, e
+		}
+	}
+	for i, cmd := range inodeCmds {
+		if v, e := cmd.Bytes(); e == nil {
+			inodes[i], inodeExists[i] = v, true
+		} else if e != redis.Nil {
+			return snap, nil, nil, nil, e
+		}
+	}
+	for i, cmd := range lockCmds {
+		if e := cmd.Err(); e != nil && e != redis.Nil {
+			return snap, nil, nil, nil, e
+		}
+		owners[i] = cmd.Val()
+	}
+	return snap, inodes, inodeExists, owners, nil
+}
+
+func (m *redisMeta) readRedisSessionState(ctx Context, rds redisPipeliner, sid uint64, ssid, inodeKey, lockKey string) (
+	snap redisSessionSnapshot, inode []byte, inodeExists bool, owners []string, err error) {
+	var inodeKeys, lockKeys []string
+	if inodeKey != "" {
+		inodeKeys = []string{inodeKey}
+	}
+	if lockKey != "" {
+		lockKeys = []string{lockKey}
+	}
+	snap, inodes, exists, ownerLists, err := m.readRedisSessionStateBatch(ctx, rds, sid, ssid, inodeKeys, lockKeys)
+	if err != nil {
+		return snap, nil, false, nil, err
+	}
+	if len(inodes) > 0 {
+		inode, inodeExists = inodes[0], exists[0]
+	}
+	if len(ownerLists) > 0 {
+		owners = ownerLists[0]
+	}
+	return snap, inode, inodeExists, owners, nil
+}
+
+func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned *atomic.Bool, selfClean bool) error {
+	epochOK := func() bool {
+		if m.sessionEpoch.Load() != epoch {
+			return false
+		}
+		return abandoned == nil || !abandoned.Load()
+	}
+	if !epochOK() {
+		return nil
+	}
 	var ctx = Background()
-	ssid := strconv.FormatInt(int64(sid), 10)
+	ssid := strconv.FormatUint(sid, 10)
+	initial, _, _, _, err := m.readRedisSessionState(ctx, m.rdb, sid, ssid, "", "")
+	if err != nil {
+		return fmt.Errorf("read session %d: %s", sid, err)
+	}
+	if (!selfClean || sid != m.sid) && initial.hasScore && initial.score > float64(time.Now().Unix()) {
+		return nil
+	}
+	if (!selfClean || sid != m.sid) && initial.hasLegacy && initial.legacyScore > float64(time.Now().Add(-5*time.Minute).Unix()) {
+		return nil
+	}
+	if selfClean && sid == m.sid {
+		// Fail closed if session state is present: only clean our own session
+		// when gen/info/expiry match exactly. If all state is absent (stale
+		// cleanup already removed it), still clean orphaned locks/sustained
+		// entries under the per-transaction session guard.
+		own, _ := m.sessionJSON.Load().([]byte)
+		if len(own) == 0 {
+			return nil
+		}
+		if initial.hasLegacy && initial.legacyScore > float64(time.Now().Add(-5*time.Minute).Unix()) {
+			return nil
+		}
+		if initial.hasGen || initial.hasInfo || initial.hasScore {
+			if !initial.hasGen || !initial.hasInfo || len(initial.info) == 0 ||
+				!bytes.Equal(initial.info, own) || !initial.hasScore || initial.score > float64(m.expireTime()+5) {
+				return nil
+			}
+		}
+	}
+	var fail bool
+	const batchSize = redisCleanupBatchSize
+	// release locks
 	key := m.lockedKey(sid)
-	if inodes, err := m.rdb.SMembers(ctx, key).Result(); err == nil {
-		for _, k := range inodes {
-			owners, err := m.rdb.HKeys(ctx, k).Result()
-			if err != nil {
-				logger.Warnf("HKeys %s: %s", k, err)
-				fail = true
+	if allLocks, lerr := m.rdb.SMembers(ctx, key).Result(); lerr == nil {
+		locks := make([]string, 0, len(allLocks))
+		for _, k := range allLocks {
+			if !strings.HasPrefix(k, m.prefix) {
+				logger.Warnf("Skip invalid lock key %q of sid %d", k, sid)
 				continue
 			}
-			var fields []string
-			for _, o := range owners {
-				if strings.Split(o, "_")[0] == ssid {
-					fields = append(fields, o)
-				}
+			locks = append(locks, k)
+		}
+		for start := 0; start < len(locks); start += batchSize {
+			if !epochOK() {
+				return nil
 			}
-			if len(fields) > 0 {
-				// TODO
-				if err = m.rdb.HDel(ctx, k, fields...).Err(); err != nil {
-					logger.Warnf("HDel %s %s: %s", k, fields, err)
-					fail = true
-					continue
-				}
+			end := start + batchSize
+			if end > len(locks) {
+				end = len(locks)
 			}
-			// TODO
-			if err = m.rdb.SRem(ctx, key, k).Err(); err != nil {
-				logger.Warnf("SRem %s %s: %s", key, k, err)
+			batch := locks[start:end]
+			var aborted bool
+			watch := make([]string, 0, len(batch)+3)
+			watch = append(watch, batch...)
+			watch = append(watch, key)
+			watch = append(watch, m.sessionGuardWatchKeys(sid, &initial)...)
+			err := m.txn(ctx, func(tx *redis.Tx) error {
+				aborted = false
+				if !epochOK() {
+					aborted = true
+					return nil
+				}
+				cur, _, _, ownerLists, err := m.readRedisSessionStateBatch(ctx, tx, sid, ssid, nil, batch)
+				if err != nil {
+					return err
+				}
+				if !epochOK() || initial.changed(cur) {
+					aborted = true
+					return nil
+				}
+				fieldsList := make([][]string, len(batch))
+				for i, owners := range ownerLists {
+					for _, o := range owners {
+						if strings.Split(o, "_")[0] == ssid {
+							fieldsList[i] = append(fieldsList[i], o)
+						}
+					}
+				}
+				_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+					for i, k := range batch {
+						if len(fieldsList[i]) > 0 {
+							pipe.HDel(ctx, k, fieldsList[i]...)
+						}
+					}
+					if len(batch) > 0 {
+						pipe.SRem(ctx, key, batchMembers(batch)...)
+					}
+					return nil
+				})
+				return err
+			}, watch...)
+			if aborted {
+				return nil
+			}
+			if err != nil {
+				logger.Warnf("Delete locks of sid %d (batch %d): %s", sid, len(batch), err)
 				fail = true
 			}
 		}
 	} else {
-		logger.Warnf("SMembers %s: %s", key, err)
+		logger.Warnf("SMembers %s: %s", key, lerr)
 		fail = true
 	}
 
 	key = m.sustained(sid)
-	if inodes, err := m.rdb.SMembers(ctx, key).Result(); err == nil {
-		for _, sinode := range inodes {
-			inode, _ := strconv.ParseUint(sinode, 10, 64)
-			if err = m.doDeleteSustainedInode(sid, Ino(inode)); err != nil {
-				logger.Warnf("Delete sustained inode %d of sid %d: %s", inode, sid, err)
+	if members, serr := m.rdb.SMembers(ctx, key).Result(); serr == nil {
+		inodes := make([]Ino, 0, len(members))
+		for _, sinode := range members {
+			inode, perr := strconv.ParseUint(sinode, 10, 64)
+			if perr != nil {
+				logger.Warnf("Skip invalid sustained inode %q of sid %d: %s", sinode, sid, perr)
+				continue
+			}
+			inodes = append(inodes, Ino(inode))
+		}
+		for start := 0; start < len(inodes); start += batchSize {
+			if !epochOK() {
+				return nil
+			}
+			end := start + batchSize
+			if end > len(inodes) {
+				end = len(inodes)
+			}
+			changed, derr := m.doDeleteSustainedInodesBatch(sid, ssid, inodes[start:end], &initial, epochOK)
+			if derr != nil {
+				logger.Warnf("Delete sustained inodes of sid %d (batch %d): %s", sid, end-start, derr)
 				fail = true
+			} else if changed {
+				return nil
 			}
 		}
 	} else {
-		logger.Warnf("SMembers %s: %s", key, err)
+		logger.Warnf("SMembers %s: %s", key, serr)
 		fail = true
 	}
 
+	if !epochOK() {
+		return nil
+	}
 	if fail {
 		return fmt.Errorf("failed to clean up sid %d", sid)
-	} else {
-		var removed *redis.IntCmd
-		if _, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+	}
+	var removed *redis.IntCmd
+	var aborted bool
+	if err := m.txn(ctx, func(tx *redis.Tx) error {
+		aborted = false
+		if !epochOK() {
+			aborted = true
+			return nil
+		}
+		cur, _, _, _, err := m.readRedisSessionState(ctx, tx, sid, ssid, "", "")
+		if err != nil {
+			return err
+		}
+		if !epochOK() || initial.changed(cur) {
+			aborted = true
+			return nil
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.HDel(ctx, m.sessionInfos(), ssid)
 			removed = pipe.ZRem(ctx, m.allSessions(), ssid)
+			pipe.Del(ctx, m.sessionGenKey(sid))
 			m.genLog(ctx, pipe, time.Now(), "CLEANSESSION(%d)", sid)
 			return nil
-		}); err != nil {
-			return err
-		}
-		if n, err := removed.Result(); err != nil {
-			return err
-		} else if n == 1 {
+		})
+		return err
+	}, m.sessionGuardWatchKeys(sid, &initial)...); err != nil {
+		return err
+	}
+	if aborted {
+		return nil
+	}
+	if n, err := removed.Result(); err != nil {
+		return err
+	} else if n == 1 {
+		return nil
+	}
+	if initial.hasScore {
+		return nil
+	}
+	// Legacy sessions have no hash/zset entry; re-check after deleting our
+	// session state so a concurrent reuse is not removed.
+	cur, _, _, _, err := m.readRedisSessionState(ctx, m.rdb, sid, ssid, "", "")
+	if err != nil {
+		return err
+	}
+	if cur.hasGen || cur.hasInfo || cur.hasScore {
+		return nil
+	}
+	return m.removeStaleLegacySession(ctx, ssid, epochOK)
+}
+
+func batchMembers(keys []string) []interface{} {
+	members := make([]interface{}, len(keys))
+	for i, k := range keys {
+		members[i] = k
+	}
+	return members
+}
+
+func (m *redisMeta) removeStaleLegacySession(ctx Context, ssid string, epochOK func() bool) error {
+	var aborted bool
+	err := m.rdb.Watch(ctx, func(tx *redis.Tx) error {
+		aborted = false
+		if !epochOK() {
+			aborted = true
 			return nil
 		}
-		return m.rdb.ZRem(ctx, legacySessions, ssid).Err()
+		score, err := tx.ZScore(ctx, legacySessions, ssid).Result()
+		if err == redis.Nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !epochOK() || score > float64(time.Now().Add(-5*time.Minute).Unix()) {
+			aborted = true
+			return nil
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.ZRem(ctx, legacySessions, ssid)
+			return nil
+		})
+		return err
+	}, legacySessions)
+	if aborted || err == redis.TxFailedErr {
+		return nil
 	}
+	return err
 }
 
 func (m *redisMeta) doFindStaleSessions(limit int) ([]uint64, error) {
@@ -3006,9 +3382,14 @@ func (m *redisMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	sids := make([]uint64, len(vals))
-	for i, v := range vals {
-		sids[i], _ = strconv.ParseUint(v, 10, 64)
+	sids := make([]uint64, 0, len(vals))
+	for _, v := range vals {
+		sid, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			logger.Warnf("Skip invalid stale session member %q: %s", v, err)
+			continue
+		}
+		sids = append(sids, sid)
 	}
 	limit -= len(sids)
 	if limit <= 0 {
@@ -3025,7 +3406,11 @@ func (m *redisMeta) doFindStaleSessions(limit int) ([]uint64, error) {
 		return sids, nil
 	}
 	for _, v := range vals {
-		sid, _ := strconv.ParseUint(v, 10, 64)
+		sid, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			logger.Warnf("Skip invalid legacy session member %q: %s", v, err)
+			continue
+		}
 		sids = append(sids, sid)
 	}
 	return sids, nil
@@ -3042,6 +3427,7 @@ func (m *redisMeta) doRefreshSession() error {
 			Score:  float64(expire),
 			Member: ssid,
 		})
+		pipe.Set(ctx, m.sessionGenKey(m.sid), newRedisSessionGen(expire), redisSessionGenTTL(expire))
 		return nil
 	})
 	if err == nil && created.Val() {
@@ -3050,22 +3436,138 @@ func (m *redisMeta) doRefreshSession() error {
 	return err
 }
 
-func (m *redisMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
-	var attr Attr
+func (m *redisMeta) doDeleteSustainedInodesBatch(sid uint64, ssid string, inodes []Ino, guard *redisSessionSnapshot, epochOK func() bool) (bool, error) {
+	if len(inodes) == 0 {
+		return false, nil
+	}
+	type deletedSustained struct {
+		inode    Ino
+		attr     Attr
+		newSpace int64
+	}
 	var ctx = Background()
-	var newSpace int64
+	var changed bool
+	inodeKeys := make([]string, len(inodes))
+	keys := make([]string, 0, len(inodes)+3)
+	for i, inode := range inodes {
+		inodeKeys[i] = m.inodeKey(inode)
+	}
+	keys = append(keys, inodeKeys...)
+	keys = append(keys, m.sessionGuardWatchKeys(sid, guard)...)
+	var deleted []deletedSustained
+	var totalSpace int64
 	err := m.txn(ctx, func(tx *redis.Tx) error {
-		newSpace = 0
-		a, err := tx.Get(ctx, m.inodeKey(inode)).Bytes()
-		if err == redis.Nil {
+		changed = false
+		if epochOK != nil && !epochOK() {
+			changed = true
 			return nil
 		}
+		cur, vals, exists, _, err := m.readRedisSessionStateBatch(ctx, tx, sid, ssid, inodeKeys, nil)
 		if err != nil {
 			return err
 		}
+		if (epochOK != nil && !epochOK()) || (guard != nil && guard.changed(cur)) {
+			changed = true
+			return nil
+		}
+		dels := make([]deletedSustained, 0, len(inodes))
+		var space int64
+		for i, ok := range exists {
+			if !ok {
+				continue
+			}
+			if len(vals[i]) < 63 {
+				logger.Warnf("Skip malformed attr of inode %d (len=%d)", inodes[i], len(vals[i]))
+				continue
+			}
+			var attr Attr
+			m.parseAttr(vals[i], &attr)
+			aligned := align4K(attr.Length)
+			dels = append(dels, deletedSustained{inode: inodes[i], attr: attr, newSpace: aligned})
+			space -= aligned
+		}
+		deleted, totalSpace = dels, space
+		if len(dels) == 0 {
+			return nil
+		}
+		now := time.Now()
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			members := make([]interface{}, 0, len(dels))
+			for _, d := range dels {
+				pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(now.Unix()), Member: m.toDelete(d.inode, d.attr.Length)})
+				pipe.Del(ctx, m.inodeKey(d.inode))
+				m.genLog(ctx, pipe, now, "DELSUSTAINED(%d,%d)", sid, d.inode)
+				members = append(members, strconv.Itoa(int(d.inode)))
+			}
+			pipe.IncrBy(ctx, m.usedSpaceKey(), space)
+			pipe.DecrBy(ctx, m.totalInodesKey(), int64(len(dels)))
+			pipe.SRem(ctx, m.sustained(sid), members...)
+			return nil
+		})
+		return err
+	}, keys...)
+	if err != nil || changed {
+		return changed, err
+	}
+	if len(deleted) > 0 {
+		m.updateStats(totalSpace, -int64(len(deleted)))
+		for _, d := range deleted {
+			m.tryDeleteFileData(d.inode, d.attr.Length, false)
+			m.updateUserGroupStat(ctx, d.attr.Uid, d.attr.Gid, -d.newSpace, -1)
+		}
+	}
+	return false, nil
+}
+
+func (m *redisMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
+	_, err := m.doDeleteSustainedInodeIf(sid, inode, nil)
+	return err
+}
+
+func (m *redisMeta) doDeleteSustainedInodeIf(sid uint64, inode Ino, guard *redisSessionSnapshot) (bool, error) {
+	var attr Attr
+	var ctx = Background()
+	var newSpace int64
+	var changed bool
+	ssid := strconv.FormatUint(sid, 10)
+	keys := []string{m.inodeKey(inode)}
+	if guard != nil {
+		keys = append(keys, m.sessionGenKey(sid))
+	}
+	err := m.txn(ctx, func(tx *redis.Tx) error {
+		changed = false
+		newSpace = 0
+		var a []byte
+		if guard != nil {
+			cur, inodeVal, inodeExists, _, err := m.readRedisSessionState(ctx, tx, sid, ssid, m.inodeKey(inode), "")
+			if err != nil {
+				return err
+			}
+			if guard.changed(cur) {
+				changed = true
+				return nil
+			}
+			if !inodeExists {
+				return nil
+			}
+			a = inodeVal
+		} else {
+			var err error
+			a, err = tx.Get(ctx, m.inodeKey(inode)).Bytes()
+			if err == redis.Nil {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if len(a) < 63 {
+			logger.Warnf("Skip malformed attr of inode %d (len=%d)", inode, len(a))
+			return nil
+		}
 		m.parseAttr(a, &attr)
 		newSpace = -align4K(attr.Length)
-		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		_, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.ZAdd(ctx, m.delfiles(), redis.Z{Score: float64(time.Now().Unix()), Member: m.toDelete(inode, attr.Length)})
 			pipe.Del(ctx, m.inodeKey(inode))
 			pipe.IncrBy(ctx, m.usedSpaceKey(), newSpace)
@@ -3075,13 +3577,13 @@ func (m *redisMeta) doDeleteSustainedInode(sid uint64, inode Ino) error {
 			return nil
 		})
 		return err
-	}, m.inodeKey(inode))
+	}, keys...)
 	if err == nil && newSpace < 0 {
 		m.updateStats(newSpace, -1)
 		m.tryDeleteFileData(inode, attr.Length, false)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, newSpace, -1)
 	}
-	return err
+	return changed, err
 }
 
 func (m *redisMeta) doRead(ctx Context, inode Ino, indx uint32) ([]*slice, syscall.Errno) {

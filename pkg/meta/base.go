@@ -240,7 +240,7 @@ func (symCache *symlinkCache) Store(inode Ino, path []byte) {
 	}
 }
 
-func (symCache *symlinkCache) clean(ctx Context, wg *sync.WaitGroup) {
+func (symCache *symlinkCache) clean(ctx Context, wg *sessionWaitGroup) {
 	defer wg.Done()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -291,20 +291,23 @@ type baseMeta struct {
 	symlinks     *symlinkCache
 	msgCallbacks *msgCallbacks
 	reloadCb     []func(*Format)
-	umounting    bool
-	sesMu        sync.Mutex
+	umounting    atomic.Bool
+	reviveMu     chan struct{} // serialize session revival with CloseSession cleanup
 	aclCache     aclAPI.Cache
 
-	sessCtx Context
-	sessWG  sync.WaitGroup
+	sessCtxMu         sync.RWMutex
+	sessCtx           Context
+	sessionEpoch      atomic.Uint64
+	localStatsSession atomic.Bool
+	sessWG            sessionWaitGroup
 
 	dSliceMu sync.Mutex
-	dSliceWG sync.WaitGroup
+	dSliceWG sessionWaitGroup
 
 	dirStatsLock sync.RWMutex
 	dirStats     map[Ino]dirStat
 
-	fsStatsLock sync.Mutex
+	fsStatsLock chan struct{}
 	*fsStat
 
 	parentMu        sync.Mutex        // protect dirParents
@@ -330,11 +333,15 @@ type baseMeta struct {
 	usedInodesG  prometheus.Gauge
 	totalSpaceG  prometheus.Gauge
 	totalInodesG prometheus.Gauge
-	txDist       prometheus.Histogram
-	txRestart    *prometheus.CounterVec
-	opDist       prometheus.Histogram
-	opCount      *prometheus.CounterVec
-	opDuration   *prometheus.CounterVec
+	// statsRecalibrationPendingG counts durable pending recalibration records
+	// written when an unconfirmed stats delta loses its dedup evidence.
+	statsRecalibrationPendingG prometheus.Gauge
+	statsRecalibrationScanG    prometheus.Gauge
+	txDist                     prometheus.Histogram
+	txRestart                  *prometheus.CounterVec
+	opDist                     prometheus.Histogram
+	opCount                    *prometheus.CounterVec
+	opDuration                 *prometheus.CounterVec
 
 	// Subdir info metric
 	subdirInfoG *prometheus.GaugeVec
@@ -378,6 +385,8 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		},
 		dirStats:    make(map[Ino]dirStat),
 		dirParents:  make(map[Ino]Ino),
+		fsStatsLock: make(chan struct{}, 1),
+		reviveMu:    make(chan struct{}, 1),
 		dirQuotas:   make(map[uint64]*Quota),
 		userQuotas:  make(map[uint64]*Quota),
 		groupQuotas: make(map[uint64]*Quota),
@@ -401,6 +410,14 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		totalInodesG: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "total_inodes",
 			Help: "Total number of inodes.",
+		}),
+		statsRecalibrationScanG: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "stats_recalibration_last_scan_timestamp_seconds",
+			Help: "Unix time of the last successful complete scan for pending stats recalibrations on this client.",
+		}),
+		statsRecalibrationPendingG: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "stats_recalibration_pending",
+			Help: "Number of stats counter deltas awaiting manual recalibration after dedup evidence was lost.",
 		}),
 		txDist: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "transaction_durations_histogram_seconds",
@@ -549,6 +566,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(m.usedInodesG)
 	reg.MustRegister(m.totalSpaceG)
 	reg.MustRegister(m.totalInodesG)
+	reg.MustRegister(m.statsRecalibrationPendingG, m.statsRecalibrationScanG)
 	reg.MustRegister(m.dirQuotaMaxSpaceG)
 	reg.MustRegister(m.dirQuotaMaxInodesG)
 	reg.MustRegister(m.dirQuotaUsedSpaceG)
@@ -574,7 +592,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 
 	go func() {
 		for {
-			if m.sessCtx != nil && m.sessCtx.Canceled() {
+			if ctx := m.getSessCtx(); ctx != nil && ctx.Canceled() {
 				return
 			}
 			var totalSpace, availSpace, iused, iavail uint64
@@ -592,7 +610,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 
 	go func() {
 		for {
-			if m.sessCtx != nil && m.sessCtx.Canceled() {
+			if ctx := m.getSessCtx(); ctx != nil && ctx.Canceled() {
 				return
 			}
 			m.cleanupQuotaMetrics()
@@ -785,8 +803,11 @@ func (m *baseMeta) currentSessionInfo() []byte {
 }
 
 func (m *baseMeta) NewSession(record bool) error {
-	m.sessCtx = Background()
-	ctx := m.sessCtx
+	m.localStatsSession.Store(!record)
+	m.sessionEpoch.Add(1)
+	m.umounting.Store(false)
+	m.setSessCtx(Background())
+	ctx := m.getSessCtx()
 	go m.refresh(ctx)
 
 	if err := m.en.cacheACLs(ctx); err != nil {
@@ -853,14 +874,30 @@ func (m *baseMeta) startDeleteSliceTasks() {
 	m.sessWG.Add(m.conf.MaxDeletes)
 	m.dSliceWG.Add(m.conf.MaxDeletes)
 	m.dslices = make(chan Slice, m.conf.MaxDeletes*10240)
+	ctx := m.getSessCtx()
 	for i := 0; i < m.conf.MaxDeletes; i++ {
-		go func(dslices chan Slice) {
+		go func(ctx Context, dslices chan Slice) {
 			defer m.sessWG.Done()
 			defer m.dSliceWG.Done()
 			for {
 				select {
-				case <-m.sessCtx.Done():
-					return
+				case <-ctx.Done():
+					// Drain already queued deletions so shutdown does not
+					// drop slices that were accepted before cancellation.
+					for {
+						m.dSliceMu.Lock()
+						select {
+						case s, ok := <-dslices:
+							m.dSliceMu.Unlock()
+							if !ok {
+								return
+							}
+							m.deleteSlice_(s.Id, s.Size)
+						default:
+							m.dSliceMu.Unlock()
+							return
+						}
+					}
 				case s, ok := <-dslices:
 					if !ok {
 						return
@@ -868,11 +905,11 @@ func (m *baseMeta) startDeleteSliceTasks() {
 					m.deleteSlice_(s.Id, s.Size)
 				}
 			}
-		}(m.dslices)
+		}(ctx, m.dslices)
 	}
 }
 
-func (m *baseMeta) stopDeleteSliceTasks() {
+func (m *baseMeta) stopDeleteSliceTasksBefore(deadline time.Time) {
 	m.dSliceMu.Lock()
 	if m.conf.MaxDeletes <= 0 || m.dslices == nil {
 		m.dSliceMu.Unlock()
@@ -881,7 +918,11 @@ func (m *baseMeta) stopDeleteSliceTasks() {
 	close(m.dslices)
 	m.dslices = nil
 	m.dSliceMu.Unlock()
-	m.dSliceWG.Wait()
+	m.dSliceWG.WaitBefore(deadline, "wait for delete slice workers")
+}
+
+func (m *baseMeta) stopDeleteSliceTasks() {
+	m.stopDeleteSliceTasksBefore(time.Time{})
 }
 
 func (m *baseMeta) expireTime() int64 {
@@ -901,6 +942,19 @@ func (m *baseMeta) OnReload(fn func(f *Format)) {
 const UmountCode = 11
 
 // reloadFormat reloads the stored format and republishes it.
+func (m *baseMeta) setSessCtx(ctx Context) {
+	m.sessCtxMu.Lock()
+	m.sessCtx = ctx
+	m.sessCtxMu.Unlock()
+}
+
+func (m *baseMeta) getSessCtx() Context {
+	m.sessCtxMu.RLock()
+	ctx := m.sessCtx
+	m.sessCtxMu.RUnlock()
+	return ctx
+}
+
 func (m *baseMeta) reloadFormat() {
 	old := m.getFormat()
 	format, err := m.loadFormat(false)
@@ -933,6 +987,36 @@ func (m *baseMeta) reloadFormat() {
 	m.setFormat(format)
 }
 
+func (m *baseMeta) lockRevive() {
+	m.reviveMu <- struct{}{}
+}
+
+func (m *baseMeta) unlockRevive() {
+	<-m.reviveMu
+}
+
+func (m *baseMeta) lockReviveBefore(deadline time.Time) bool {
+	if m.reviveMu == nil {
+		return false
+	}
+	if deadline.IsZero() {
+		m.lockRevive()
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case m.reviveMu <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (m *baseMeta) refresh(ctx Context) {
 	for {
 		if ctx.Canceled() {
@@ -943,18 +1027,32 @@ func (m *baseMeta) refresh(ctx Context) {
 		} else { // use default value
 			utils.SleepWithJitter(time.Second * 12)
 		}
-		m.sesMu.Lock()
-		if m.umounting {
-			m.sesMu.Unlock()
+		if ctx.Canceled() || m.umounting.Load() {
 			return
 		}
-		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 {
-			if err := m.en.doRefreshSession(); err != nil {
-				logger.Errorf("Refresh session %d: %s", m.sid, err)
+		if !m.conf.ReadOnly && m.conf.Heartbeat > 0 && m.sid > 0 && !m.localStatsSession.Load() {
+			if !m.lockReviveBefore(time.Now().Add(statsFlushTimeout)) {
+				if m.umounting.Load() || ctx.Canceled() {
+					return
+				}
+				continue
 			}
+			if m.umounting.Load() || ctx.Canceled() {
+				m.unlockRevive()
+				return
+			}
+			if err := m.en.doRefreshSession(); err != nil {
+				if ctx.Canceled() {
+					logger.Debugf("Refresh session %d interrupted: %s", m.sid, err)
+				} else {
+					logger.Errorf("Refresh session %d: %s", m.sid, err)
+				}
+			}
+			m.unlockRevive()
 		}
-		m.sesMu.Unlock()
-
+		if ctx.Canceled() {
+			return
+		}
 		m.reloadFormat()
 
 		if v, err := m.en.getCounter(usedSpace); err == nil {
@@ -974,18 +1072,41 @@ func (m *baseMeta) refresh(ctx Context) {
 		}
 		if ok, err := m.en.setIfSmall("lastCleanupSessions", time.Now().Unix(), int64((m.conf.Heartbeat * 9 / 10).Seconds())); err != nil {
 			logger.Warnf("checking counter lastCleanupSessions: %s", err)
-		} else if ok {
-			go m.CleanStaleSessions(ctx)
+		} else if ok && m.registerSessionCleanup(ctx) {
+			go m.cleanStaleSessions(ctx)
 		}
 	}
 }
 
+// Register before spawning. CloseSession closes admission under the same
+// lock, so even a delayed goroutine is included in the final drain.
+func (m *baseMeta) registerSessionCleanup(ctx Context) bool {
+	m.sessCtxMu.RLock()
+	defer m.sessCtxMu.RUnlock()
+	if ctx.Canceled() || m.umounting.Load() {
+		return false
+	}
+	m.sessWG.Add(1)
+	return true
+}
+
 func (m *baseMeta) CleanStaleSessions(ctx Context) {
+	if m.registerSessionCleanup(ctx) {
+		m.cleanStaleSessions(ctx)
+	}
+}
+
+func (m *baseMeta) cleanStaleSessions(ctx Context) {
+	defer m.sessWG.Done()
+	if ctx.Canceled() {
+		return
+	}
 	sids, err := m.en.doFindStaleSessions(1000)
 	if err != nil {
 		logger.Warnf("scan stale sessions: %s", err)
 		return
 	}
+	epoch := m.sessionEpoch.Load()
 	for _, sid := range sids {
 		if ctx.Canceled() {
 			return
@@ -995,36 +1116,271 @@ func (m *baseMeta) CleanStaleSessions(ctx Context) {
 			logger.Warnf("Get session info %d: %v", sid, err)
 			s = &Session{Sid: sid}
 		}
-		logger.Infof("clean up stale session %d %+v: %v", sid, s.SessionInfo, m.en.doCleanStaleSession(sid))
+		var cleanErr error
+		if ec, ok := m.en.(interface {
+			doCleanStaleSessionEpoch(uint64, uint64) error
+		}); ok {
+			cleanErr = ec.doCleanStaleSessionEpoch(sid, epoch)
+		} else {
+			cleanErr = m.en.doCleanStaleSession(sid)
+		}
+		logger.Infof("clean up stale session %d %+v: %v", sid, s.SessionInfo, cleanErr)
+	}
+	if ctx.Canceled() {
+		return
+	}
+	if cleaner, ok := m.en.(interface{ cleanupStatsAckCtx(Context) error }); ok {
+		if err := cleaner.cleanupStatsAckCtx(ctx); err != nil {
+			logger.Warnf("cleanup stats ack keys: %s", err)
+		}
 	}
 }
 
 func (m *baseMeta) CloseSession() error {
-	m.FlushSession()
-	m.sesMu.Lock()
-	m.umounting = true
-	m.sesMu.Unlock()
+	deadline := time.Now().Add(statsFlushShutdownBudget)
+	m.sessCtxMu.Lock()
+	m.umounting.Store(true)
+	m.sessCtxMu.Unlock()
+	if ctx := m.getSessCtx(); ctx != nil {
+		ctx.Cancel()
+	}
+	// Stats flush is best-effort at shutdown: bound it by the shared deadline
+	// and keep it out of the returned error so a slow meta backend cannot make
+	// mount/gateway treat a normal umount as a crash.
+	flushErr := m.flushSessionBefore(deadline)
+	if flushErr != nil {
+		logger.Warnf("flush session %d: %s", m.sid, flushErr)
+	}
+	// Session cleanup must stay serialized with refresh revival. If the revive
+	// lock cannot be acquired within the remaining shutdown budget, skip the
+	// cleanup and leave the session for stale-session cleanup.
 	var err error
-	if m.sid > 0 {
-		err = m.en.doCleanStaleSession(m.sid)
+	cleaned := false
+	if m.sid > 0 && !m.conf.ReadOnly && !m.localStatsSession.Load() {
+		if !m.lockReviveBefore(deadline) {
+			logger.Warnf("Skip clean stale session %d: revive lock busy before shutdown deadline", m.sid)
+		} else {
+			cleaned = true
+			var unlocked atomic.Bool
+			release := func() {
+				if unlocked.CompareAndSwap(false, true) {
+					m.unlockRevive()
+				}
+			}
+			cleanupEpoch := m.sessionEpoch.Load()
+			var abandoned atomic.Bool
+			done := make(chan error, 1)
+			go func() {
+				var cleanErr error
+				if ec, ok := m.en.(interface {
+					doCleanStaleSessionAbandon(uint64, uint64, *atomic.Bool) error
+				}); ok {
+					cleanErr = ec.doCleanStaleSessionAbandon(m.sid, cleanupEpoch, &abandoned)
+				} else {
+					cleanErr = m.en.doCleanStaleSession(m.sid)
+				}
+				release()
+				done <- cleanErr
+			}()
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				abandoned.Store(true)
+				release()
+				logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
+			} else {
+				timer := time.NewTimer(rem)
+				select {
+				case cleanErr := <-done:
+					timer.Stop()
+					if cleanErr != nil {
+						logger.Warnf("clean stale session %d: %s", m.sid, cleanErr)
+						err = cleanErr
+					}
+				case <-timer.C:
+					abandoned.Store(true)
+					release()
+					logger.Warnf("clean stale session %d exceeded shutdown budget", m.sid)
+				}
+			}
+		}
 	}
-	if m.sessCtx != nil {
-		m.sessCtx.Cancel()
+	// Cleanup can release sustained inodes and emit new stats/quota deltas;
+	// flush again so those deltas are not left only in memory.
+	if cleaned {
+		if e := m.flushSessionBefore(deadline); e != nil {
+			logger.Warnf("flush session %d after cleanup: %s", m.sid, e)
+			if flushErr == nil {
+				flushErr = e
+			}
+		}
 	}
-	m.sessWG.Wait()
-	m.stopDeleteSliceTasks()
+	m.sessWG.WaitBefore(deadline, "wait for session workers including stale cleanup (late stats may be unflushed)")
+	// Workers may emit stats deltas while exiting; flush those too.
+	if rem := time.Until(deadline); rem > 0 {
+		if err := m.flushSessionBefore(deadline); err != nil {
+			logger.Warnf("flush session %d after workers: %s", m.sid, err)
+			if flushErr == nil {
+				flushErr = err
+			}
+		}
+	}
+	if !m.conf.ReadOnly && flushErr == nil {
+		if cleaner, ok := m.en.(interface {
+			deleteStatsAckEpoch(time.Time, uint64) error
+		}); ok {
+			epoch := m.sessionEpoch.Load()
+			if rem := time.Until(deadline); rem <= 0 {
+				logger.Warnf("Skip delete stats ack keys for session %d: shutdown budget exhausted", m.sid)
+			} else {
+				done := make(chan error, 1)
+				go func() { done <- cleaner.deleteStatsAckEpoch(deadline, epoch) }()
+				timer := time.NewTimer(rem)
+				select {
+				case cleanErr := <-done:
+					if cleanErr != nil {
+						logger.Warnf("Delete stats ack keys for session %d: %s", m.sid, cleanErr)
+					}
+				case <-timer.C:
+					logger.Warnf("Delete stats ack keys for session %d exceeded shutdown budget", m.sid)
+				}
+				timer.Stop()
+			}
+		}
+	}
+	m.stopDeleteSliceTasksBefore(deadline)
+	if flushErr != nil {
+		logger.Warnf("close session %d retaining stats ACKs after flush error: %s", m.sid, flushErr)
+	}
 	logger.Infof("close session %d: %v", m.sid, err)
 	return err
 }
 
-func (m *baseMeta) FlushSession() {
+func (m *baseMeta) flushSession() error {
+	return m.flushSessionBefore(time.Now().Add(statsFlushShutdownBudget))
+}
+
+func (m *baseMeta) flushSessionBefore(deadline time.Time) error {
 	if m.conf.ReadOnly {
+		return nil
+	}
+	err := m.flushStatsBefore(deadline)
+	m.runBoundedStep(deadline, "flush dir stat", m.doFlushDirStat)
+	quotaCtx := Background()
+	if !deadline.IsZero() {
+		if rem := time.Until(deadline); rem > 0 {
+			quotaCtx = WrapWithTimeout(Background(), rem)
+			defer quotaCtx.Cancel()
+		}
+	}
+	m.runBoundedStep(deadline, "flush quotas", func() { m.doFlushQuotasCtx(quotaCtx) })
+	logger.Infof("flush session %d:", m.sid)
+	return err
+}
+
+// sessionWaitGroup is a wait group whose deadline wait does not leave a
+// goroutine behind. sync.WaitGroup panics if it is reused while an abandoned
+// Wait is still returning; CloseSession may time out and the same Meta can
+// start a new session later (for example the restore loop).
+type sessionWaitGroup struct {
+	mu   sync.Mutex
+	n    int
+	done chan struct{}
+}
+
+func (g *sessionWaitGroup) Add(delta int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n == 0 && delta > 0 {
+		g.done = make(chan struct{})
+	}
+	g.n += delta
+	if g.n < 0 {
+		panic("sessionWaitGroup: negative counter")
+	}
+	if g.n == 0 && g.done != nil {
+		close(g.done)
+		g.done = nil
+	}
+}
+
+func (g *sessionWaitGroup) Done() { g.Add(-1) }
+
+func (g *sessionWaitGroup) waitChan() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n == 0 {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+	return g.done
+}
+
+func (g *sessionWaitGroup) Wait() { <-g.waitChan() }
+
+// WaitBefore waits for the group until deadline. Session workers may be stuck
+// inside an engine call that ignores shutdown, so umount must not wait forever.
+func (g *sessionWaitGroup) WaitBefore(deadline time.Time, name string) {
+	ch := g.waitChan()
+	select {
+	case <-ch:
+		return
+	default:
+	}
+	if deadline.IsZero() {
+		<-ch
 		return
 	}
-	m.doFlushStats()
-	m.doFlushDirStat()
-	m.doFlushQuotas()
-	logger.Infof("flush session %d:", m.sid)
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		logger.Warnf("Skip %s: shutdown budget exhausted", name)
+		return
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		logger.Warnf("%s exceeded shutdown budget", name)
+	}
+}
+
+// runBoundedStep runs fn in a goroutine and waits for it until deadline.
+// Best-effort shutdown work uses it so a stuck metadata operation cannot
+// exceed statsFlushShutdownBudget.
+func (m *baseMeta) runBoundedStep(deadline time.Time, name string, fn func()) bool {
+	if deadline.IsZero() {
+		fn()
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		logger.Warnf("Skip %s: shutdown budget exhausted", name)
+		return false
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		logger.Warnf("%s exceeded shutdown budget", name)
+		return false
+	}
+}
+
+func (m *baseMeta) FlushSession() {
+	if err := m.flushSession(); err != nil {
+		logger.Warnf("flush session %d: %s", m.sid, err)
+	}
 }
 
 func (m *baseMeta) Init(format *Format, force bool) error {
@@ -2467,7 +2823,7 @@ func (m *baseMeta) walk(ctx Context, inode Ino, p string, attr *Attr, walkFn met
 	}
 	var entries []*Entry
 	st := m.en.doReaddir(ctx, inode, 1, &entries, -1)
-	if st != 0 && st != syscall.ENOENT {
+	if st != 0 && (st != syscall.ENOENT || ctx.Value(volumeRecountKey{}) != nil) {
 		logger.Errorf("list %s: %s", p, st)
 		return st
 	}
@@ -2490,7 +2846,16 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	var inode = RootInode
 	var parent = RootInode
 	attr.Typ = TypeDirectory
-	if fpath == "/" {
+	strict := ctx.Value(volumeRecountKey{}) != nil
+	if strict {
+		// GetAttr may return a cached or synthetic root on backend failure.
+		if st := m.en.doGetAttr(ctx, RootInode, &attr); st != 0 {
+			return st
+		}
+		if !attr.Full || attr.Typ != TypeDirectory {
+			return syscall.EIO
+		}
+	} else if fpath == "/" {
 		if st := m.GetAttr(ctx, inode, &attr); st != 0 && st != syscall.ENOENT {
 			logger.Errorf("GetAttr inode %d: %s", inode, st)
 			return st
@@ -2520,13 +2885,42 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		attr.Parent = parent
 	}
 
+	format, err := m.Load(false)
+	if err != nil {
+		return errors.Wrap(err, "load meta format")
+	}
+	trashAttr := Attr{Typ: TypeDirectory}
+	walkTrash := format.TrashDays > 0
+	if strict {
+		// Disabling trash stops new moves but existing entries still count
+		// until background cleanup removes them.
+		st := m.en.doGetAttr(ctx, TrashInode, &trashAttr)
+		switch {
+		case st == syscall.ENOENT && !walkTrash:
+			// A volume that never enabled trash need not have a trash root.
+			// A missing root with surviving children is an incomplete tree.
+			var entries []*Entry
+			if st := m.en.doReaddir(ctx, TrashInode, 0, &entries, 1); st != 0 {
+				return st
+			}
+			if len(entries) > 0 {
+				return fmt.Errorf("trash root missing with surviving directory entries")
+			}
+		case st != 0:
+			return st
+		case !trashAttr.Full || trashAttr.Typ != TypeDirectory:
+			return syscall.EIO
+		default:
+			walkTrash = true
+		}
+	}
 	progress := utils.NewProgress(false)
 	defer progress.Done()
 	nodeBar := progress.AddCountBar("Checked nodes", 0)
 
-	var hasError bool
+	var hasError atomic.Bool
 	var walkError bool
-	needSyncVolumeStat := fpath == "/" && opt.Repair && opt.SyncDirStat
+	needSyncVolumeStat := fpath == "/" && opt.Recursive && opt.Repair && opt.SyncDirStat
 	seen := make(map[Ino]bool)
 	var volumeUsed, volumeInodes int64
 	recordStat := func(ino Ino, attr *Attr) {
@@ -2565,8 +2959,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 				walkError = true
 				logger.Errorf("Walk %s: %s", fpath, st)
 			}
-			if needSyncVolumeStat && m.getFormat().TrashDays > 0 {
-				trashAttr := Attr{Typ: TypeDirectory}
+			if needSyncVolumeStat && walkTrash {
 				if st := m.walk(ctx, TrashInode, "/.trash", &trashAttr, func(_ Context, ino Ino, _ string, a *Attr) {
 					recordStat(ino, a)
 				}); st != 0 {
@@ -2581,10 +2974,6 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		nodeBar.SetTotal(count)
 	}()
 
-	format, err := m.Load(false)
-	if err != nil {
-		return errors.Wrap(err, "load meta format")
-	}
 	if opt.SyncDirStat && !format.DirStats {
 		logger.Warn("dir stats is disabled, flag '--sync-dir-stat' will be ignored")
 	}
@@ -2599,6 +2988,9 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		lock.Unlock()
 		rawSlices, st := m.en.doList(ctx, inode)
 		if st != 0 {
+			if strict {
+				hasError.Store(true)
+			}
 			logger.Errorf("dolist %s: %s", path, st)
 			return
 		}
@@ -2635,11 +3027,11 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 				var attrBroken, statBroken bool
 				if attr.Full {
 					nlink, st := m.countDirNlink(ctx, inode)
-					if st == syscall.ENOENT {
+					if st == syscall.ENOENT && !strict {
 						continue
 					}
 					if st != 0 {
-						hasError = true
+						hasError.Store(true)
 						logger.Errorf("Count nlink for inode %d: %s", inode, st)
 						continue
 					}
@@ -2664,25 +3056,25 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 							attr.Ctime = now
 							attr.Length = 4 << 10
 						}
-						if st1 := m.en.doRepair(ctx, inode, attr); st1 == 0 || st1 == syscall.ENOENT {
+						if st1 := m.en.doRepair(ctx, inode, attr); st1 == 0 || (!strict && st1 == syscall.ENOENT) {
 							logger.Debugf("Path %s (inode %d) is successfully repaired", path, inode)
 						} else {
-							hasError = true
+							hasError.Store(true)
 							logger.Errorf("Repair path %s inode %d: %s", path, inode, st1)
 						}
 					} else {
 						logger.Warnf("Path %s (inode %d) can be repaired, please re-run with '--path %s --repair' to fix it", path, inode, path)
-						hasError = true
+						hasError.Store(true)
 					}
 				}
 
 				if format.DirStats {
 					stat, st := m.en.doGetDirStat(ctx, inode, false)
-					if st == syscall.ENOENT {
+					if st == syscall.ENOENT && !strict {
 						continue
 					}
 					if st != 0 {
-						hasError = true
+						hasError.Store(true)
 						logger.Errorf("get dir stat for inode %d: %v", inode, st)
 						continue
 					}
@@ -2694,7 +3086,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 					if !opt.Repair && opt.SyncDirStat {
 						s, st := m.calcDirStat(ctx, inode)
 						if st != 0 {
-							hasError = true
+							hasError.Store(true)
 							logger.Errorf("calc dir stat for inode %d: %v", inode, st)
 							continue
 						}
@@ -2706,16 +3098,16 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 
 					if opt.Repair {
 						if statBroken || opt.SyncDirStat {
-							if _, st := m.en.doSyncDirStat(ctx, inode); st == 0 || st == syscall.ENOENT {
+							if _, st := m.en.doSyncDirStat(ctx, inode); st == 0 || (!strict && st == syscall.ENOENT) {
 								logger.Debugf("Stat of path %s (inode %d) is successfully synced", path, inode)
 							} else {
-								hasError = true
+								hasError.Store(true)
 								logger.Errorf("Sync stat of path %s inode %d: %s", path, inode, st)
 							}
 						}
 					} else if statBroken {
 						logger.Warnf("Stat of path %s (inode %d) should be synced, please re-run with '--path %s --repair --sync-dir-stat' to fix it", path, inode, path)
-						hasError = true
+						hasError.Store(true)
 					}
 				}
 				nodeBar.Increment()
@@ -2723,13 +3115,13 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		}()
 	}
 	wg.Wait()
-	if needSyncVolumeStat && !walkError {
+	if needSyncVolumeStat && !walkError && !hasError.Load() {
 		if err := m.syncVolumeStat(ctx, volumeUsed, volumeInodes); err != nil {
 			logger.Errorf("Sync used space: %s", err)
-			hasError = true
+			hasError.Store(true)
 		}
 	}
-	if hasError || walkError {
+	if hasError.Load() || walkError {
 		return errors.New("some errors occurred, please check the log of fsck")
 	}
 
@@ -2837,7 +3229,7 @@ func (m *baseMeta) compactChunk(inode Ino, indx uint32, once, force bool, tierID
 	// avoid too many or duplicated compaction
 	k := uint64(inode) + (uint64(indx) << 40)
 	m.Lock()
-	if m.sessCtx != nil && m.sessCtx.Canceled() {
+	if ctx := m.getSessCtx(); ctx != nil && ctx.Canceled() {
 		m.Unlock()
 		return
 	}
@@ -3038,11 +3430,21 @@ func (m *baseMeta) deleteSlice(id uint64, size uint32) {
 		m.deleteSlice_(id, size)
 		return
 	}
-	select {
-	case <-m.sessCtx.Done():
-	case m.dslices <- Slice{Id: id, Size: size}:
+	ctx := m.getSessCtx()
+	if ctx == nil || ctx.Canceled() {
+		m.dSliceMu.Unlock()
+		m.deleteSlice_(id, size)
+		return
 	}
-	m.dSliceMu.Unlock()
+	select {
+	case m.dslices <- Slice{Id: id, Size: size}:
+		m.dSliceMu.Unlock()
+	case <-ctx.Done():
+		// During shutdown the queue may be full or draining past the budget:
+		// delete synchronously instead of dropping the slice metadata.
+		m.dSliceMu.Unlock()
+		m.deleteSlice_(id, size)
+	}
 }
 
 func (m *baseMeta) toTrash(parent Ino) bool {

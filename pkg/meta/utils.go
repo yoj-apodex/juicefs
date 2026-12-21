@@ -647,8 +647,8 @@ func callerName(ctx context.Context) string {
 			continue
 		}
 		name := fn.Name()
-		// Skip frames containing anonymous functions (indicated by dot+number)
-		if !strings.Contains(name, ".func") {
+		// Skip closures and the KV retry wrapper between txnAttempts and its caller.
+		if !strings.Contains(name, ".func") && !strings.HasSuffix(name, ".(*kvMeta).txn") {
 			return utils.MethodName(name)
 		}
 	}

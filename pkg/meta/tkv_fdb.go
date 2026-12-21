@@ -188,14 +188,27 @@ func (tx *fdbTxn) gets(keys ...[]byte) [][]byte {
 }
 
 func (tx *fdbTxn) scan(begin, end []byte, keysOnly bool, handler func(k, v []byte) bool) {
-	it := tx.GetRange(fdb.KeyRange{Begin: fdb.Key(begin), End: fdb.Key(end)},
-		fdb.RangeOptions{Mode: fdb.StreamingModeWantAll}).Iterator()
+	tx.scanLimited(begin, end, keysOnly, 0, handler)
+}
+
+func (tx *fdbTxn) scanLimited(begin, end []byte, keysOnly bool, limit int, handler func(k, v []byte) bool) int {
+	opts := fdb.RangeOptions{Mode: fdb.StreamingModeWantAll}
+	if limit > 0 {
+		opts.Limit = limit
+	}
+	it := tx.GetRange(fdb.KeyRange{Begin: fdb.Key(begin), End: fdb.Key(end)}, opts).Iterator()
+	var n int
 	for it.Advance() {
+		if limit > 0 && n >= limit {
+			break
+		}
 		kv := it.MustGet()
+		n++
 		if !handler(kv.Key, kv.Value) {
 			break
 		}
 	}
+	return n
 }
 
 func (tx *fdbTxn) exist(prefix []byte) bool {

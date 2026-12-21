@@ -17,7 +17,9 @@
 package meta
 
 import (
+	"context"
 	"fmt"
+	"math/rand"
 	"sort"
 	"strconv"
 	"sync"
@@ -249,24 +251,193 @@ func (m *baseMeta) doFlushDirStat() {
 	}
 }
 
+// statsFlushDelay is overridable in tests so phase and cancellation can be
+// exercised deterministically.
+var statsFlushDelay = func(period time.Duration) time.Duration {
+	return time.Duration(rand.Int63n(int64(period)))
+}
+
 func (m *baseMeta) flushStats(ctx Context) {
 	defer m.sessWG.Done()
-	ticker := time.NewTicker(time.Second)
+	period := m.conf.StatsFlushPeriod
+	if period < time.Second {
+		period = time.Second
+	}
+
+	// Spread the atomic counter updates of sessions started together. The wait
+	// must stay cancelable: CloseSession cancels ctx and waits on sessWG, a
+	// bare sleep would hold it for up to one whole period.
+	timer := time.NewTimer(statsFlushDelay(period))
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
+	}
+	// Flush once as soon as the phase is reached instead of after a full
+	// period, so the first flush lands in [0, P) rather than [P, 2P).
+	if ctx.Canceled() {
+		return
+	}
+	m.doFlushStatsCtx(ctx)
+
+	// The ticker is created after the first flush, otherwise the phase would
+	// drift toward P and a second flush could happen right after the first.
+	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.doFlushStats()
+			if ctx.Canceled() {
+				return
+			}
+			m.doFlushStatsCtx(ctx)
 		}
 	}
 }
 
+func (m *baseMeta) lockStats() {
+	m.fsStatsLock <- struct{}{}
+}
+
+func (m *baseMeta) unlockStats() {
+	<-m.fsStatsLock
+}
+
+func (m *baseMeta) tryLockStats() bool {
+	select {
+	case m.fsStatsLock <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// lockStatsBefore waits for fsStatsLock until deadline. It returns false if
+// the deadline expires first, so shutdown cannot be blocked by a stuck
+// background flush.
+func (m *baseMeta) lockStatsBefore(deadline time.Time) bool {
+	if deadline.IsZero() {
+		m.lockStats()
+		return true
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case m.fsStatsLock <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (m *baseMeta) doFlushStats() {
-	m.fsStatsLock.Lock()
-	m.en.doFlushStats()
-	m.fsStatsLock.Unlock()
+	m.doFlushStatsCtx(Background())
+}
+
+func (m *baseMeta) doFlushStatsCtx(ctx Context) {
+	if !m.lockStatsCtx(ctx) {
+		return
+	}
+	if f, ok := m.en.(interface{ flushStatsCtx(Context) }); ok {
+		defer m.unlockStats()
+		f.flushStatsCtx(ctx)
+		return
+	}
+	// Engines without a context-aware flush (SQL/Redis) cannot be canceled
+	// mid-call. Keep fsStatsLock owned by the detached call until it actually
+	// returns, so shutdown never starts a second concurrent flush.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer m.unlockStats()
+		m.en.doFlushStats()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		logger.Debugf("Flush stats interrupted: %s", ctx.Err())
+	}
+}
+
+func (m *baseMeta) lockStatsCtx(ctx Context) bool {
+	if ctx.Canceled() {
+		return false
+	}
+	select {
+	case m.fsStatsLock <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// statsFlushShutdownBudget leaves headroom under the 30s force-exit in
+// cmd/mount_unix.go for the rest of CloseSession.
+var statsFlushShutdownBudget = 20 * time.Second
+
+func (m *baseMeta) flushStatsBefore(deadline time.Time) error {
+	if !m.lockStatsBefore(deadline) {
+		return context.DeadlineExceeded
+	}
+	if f, ok := m.en.(interface{ flushStatsUntil(time.Time) error }); ok {
+		if deadline.IsZero() {
+			defer m.unlockStats()
+			return f.flushStatsUntil(deadline)
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			m.unlockStats()
+			return context.DeadlineExceeded
+		}
+		// Some KV clients (FDB, Badger) ignore the transaction context, so run
+		// the drain in a goroutine and return at the deadline. The goroutine
+		// keeps fsStatsLock until the engine call actually returns.
+		done := make(chan error, 1)
+		go func() {
+			err := f.flushStatsUntil(deadline)
+			m.unlockStats()
+			done <- err
+		}()
+		timer := time.NewTimer(rem)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			return err
+		case <-timer.C:
+			return context.DeadlineExceeded
+		}
+	}
+	if deadline.IsZero() {
+		defer m.unlockStats()
+		m.en.doFlushStats()
+		return nil
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		m.unlockStats()
+		return context.DeadlineExceeded
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer m.unlockStats()
+		m.en.doFlushStats()
+	}()
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return context.DeadlineExceeded
+	}
 }
 
 func (m *baseMeta) syncVolumeStat(ctx Context, used, inodes int64) error {
@@ -307,7 +478,13 @@ func (m *baseMeta) loadQuotas() {
 	if !format.DirStats && !format.UserGroupQuota {
 		return
 	}
-	m.quotasFlushLock.Lock()
+	// Never block lifecycle work (NewSession, refresh) behind a quota flush
+	// that may be stuck past the shutdown budget: skip this reload and try
+	// again on the next cycle.
+	if !m.quotasFlushLock.TryLock() {
+		logger.Debugf("Skip loading quotas: quota flush in progress")
+		return
+	}
 	defer m.quotasFlushLock.Unlock()
 
 	dirQuotas, userQuotas, groupQuotas, err := m.en.doLoadQuotas(Background())
@@ -511,7 +688,7 @@ func (m *baseMeta) flushQuotas(ctx Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.doFlushQuotas()
+			m.doFlushQuotasCtx(ctx)
 		}
 	}
 }
@@ -540,10 +717,52 @@ func (m *baseMeta) updateQuota(q *Quota, newSpace, newInodes int64) {
 }
 
 func (m *baseMeta) doFlushQuotas() {
+	m.doFlushQuotasCtx(Background())
+}
+
+func (m *baseMeta) lockQuotasFlush(ctx Context) bool {
+	wait := time.Millisecond
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		if ctx.Canceled() {
+			return false
+		}
+		if m.quotasFlushLock.TryLock() {
+			if ctx.Canceled() {
+				m.quotasFlushLock.Unlock()
+				return false
+			}
+			return true
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+		if wait < 10*time.Millisecond {
+			wait *= 2
+			if wait > 10*time.Millisecond {
+				wait = 10 * time.Millisecond
+			}
+		}
+	}
+}
+
+func (m *baseMeta) doFlushQuotasCtx(ctx Context) {
 	if !m.getFormat().DirStats && !m.getFormat().UserGroupQuota {
 		return
 	}
-	m.quotasFlushLock.Lock()
+	if !m.lockQuotasFlush(ctx) {
+		return
+	}
 	defer m.quotasFlushLock.Unlock()
 
 	var allQuotas []*iQuota
@@ -553,9 +772,14 @@ func (m *baseMeta) doFlushQuotas() {
 	allQuotas = append(allQuotas, m.collectQuotas(GroupQuotaType, m.groupQuotas)...)
 	m.quotaMu.RUnlock()
 
-	if len(allQuotas) == 0 {
+	if len(allQuotas) == 0 || ctx.Canceled() {
 		return
 	}
+	// Quota deltas are applied additively without idempotency tokens. Do not
+	// let shutdown cancellation or a deadline abort an in-flight commit: an
+	// applied-but-canceled transaction would leave the pending delta in memory
+	// and be replayed on the next flush. CloseSession bounds its wait for the
+	// lock and call with runBoundedStep instead.
 	if err := m.en.doFlushQuotas(Background(), allQuotas); err != nil {
 		logger.Warnf("Flush quotas: %s", err)
 		return
