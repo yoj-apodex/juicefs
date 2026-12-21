@@ -523,3 +523,64 @@ func TestSQLCleanupEpochAndAbandonedGuards(t *testing.T) {
 		t.Fatalf("current cleanup left %d session rows, want 0", n)
 	}
 }
+
+func TestSQLCleanupSelfClosePartialAndForeignMetadata(t *testing.T) {
+	mc, err := newSQLMeta("sqlite3", filepath.Join(t.TempDir(), "jfs-cleanup-self.db"), testConfig())
+	if err != nil {
+		t.Fatalf("newSQLMeta: %s", err)
+	}
+	m := mc.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if err := m.doInit(&Format{Name: "test"}, true); err != nil {
+		t.Fatalf("doInit: %s", err)
+	}
+	const sid = uint64(97)
+	m.sid = sid
+	m.localStatsSession.Store(false)
+	if err := m.doNewSession([]byte(`{"local":true}`), false); err != nil {
+		t.Fatalf("doNewSession: %s", err)
+	}
+	countSession := func() int64 {
+		t.Helper()
+		var rows []session2
+		if err := m.simpleTxn(Background(), func(s *xorm.Session) error {
+			return s.Where("sid=?", sid).Find(&rows)
+		}); err != nil {
+			t.Fatalf("query session: %s", err)
+		}
+		return int64(len(rows))
+	}
+	update := func(expire int64, info []byte) {
+		t.Helper()
+		if err := m.txn(func(s *xorm.Session) error {
+			_, err := s.Cols("expire", "info").Update(&session2{Sid: sid, Expire: expire, Info: info}, &session2{Sid: sid})
+			return err
+		}); err != nil {
+			t.Fatalf("update session: %s", err)
+		}
+	}
+	// Partial metadata (missing Info) with a live row skips self-clean.
+	update(time.Now().Add(time.Hour).Unix(), nil)
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("partial-info self-clean deleted session row: rows=%d", n)
+	}
+	// Matching Info but an expiry beyond what this process could write skips.
+	update(time.Now().Add(time.Hour).Unix(), []byte(`{"local":true}`))
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countSession(); n != 1 {
+		t.Fatalf("foreign-expiry self-clean deleted session row: rows=%d", n)
+	}
+	// Expired own session is cleaned normally.
+	update(time.Now().Add(-time.Hour).Unix(), []byte(`{"local":true}`))
+	if err := m.doCleanStaleSessionAbandon(sid, m.sessionEpoch.Load(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countSession(); n != 0 {
+		t.Fatalf("own expired self-clean left %d rows, want 0", n)
+	}
+}

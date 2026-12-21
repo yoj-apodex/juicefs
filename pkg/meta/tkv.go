@@ -1812,7 +1812,7 @@ func (m *kvMeta) getKeysRetry(keys ...[]byte) ([][]byte, error) {
 }
 
 func (m *kvMeta) doCleanStaleSession(sid uint64) error {
-	return m.doCleanStaleSessionInternal(sid, m.sessionEpoch.Load(), nil, true)
+	return m.doCleanStaleSessionInternal(sid, m.sessionEpoch.Load(), nil, sid == m.sid)
 }
 
 func (m *kvMeta) doCleanStaleSessionEpoch(sid uint64, epoch uint64) error {
@@ -1850,10 +1850,13 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		// snapshot is not a stale session and must be left alone.
 		return nil
 	}
-	if selfClean && sid == m.sid && len(initialSess) > 0 && len(initialInfo) > 0 {
-		// A remote mount may have reused this sid before cleanup took its
-		// snapshot; only clean a session that still carries our session info.
-		if own, ok := m.sessionJSON.Load().([]byte); ok && len(own) > 0 && !bytes.Equal(initialInfo, own) {
+	if selfClean && sid == m.sid {
+		// A remote mount may have reused this sid, or the metadata may be a
+		// partial write; only clean a live-looking session that still carries
+		// our exact info and an expiry we could have written.
+		own, _ := m.sessionJSON.Load().([]byte)
+		if len(own) == 0 || len(initialSess) != 8 || len(initialInfo) == 0 ||
+			!bytes.Equal(initialInfo, own) || m.parseInt64(initialSess) > m.expireTime()+5 {
 			return nil
 		}
 	}

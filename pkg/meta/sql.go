@@ -791,13 +791,17 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 	for {
 		beans := session2{Sid: m.sid, Expire: m.expireTime(), Info: sinfo}
 		if update {
-			return m.txn(func(s *xorm.Session) error {
+			err = m.txn(func(s *xorm.Session) error {
 				_, err = s.Cols("expire", "info").Update(&beans, &session2{Sid: beans.Sid})
 				if err == nil {
 					m.genLog(Background(), s, time.Now().UnixNano(), "NEWSESSION(%d,%d,%s)", m.sid, beans.Expire, logEncode(sinfo))
 				}
 				return err
 			})
+			if err == nil && sinfo != nil {
+				m.sessionJSON.Store(append([]byte(nil), sinfo...))
+			}
+			return err
 		} else {
 			if err = m.txn(func(s *xorm.Session) error {
 				if err := mustInsert(s, &beans); err != nil {
@@ -821,6 +825,9 @@ func (m *dbMeta) doNewSession(sinfo []byte, update bool) error {
 				return fmt.Errorf("insert new session %d: %s", m.sid, err)
 			}
 		}
+	}
+	if sinfo != nil {
+		m.sessionJSON.Store(append([]byte(nil), sinfo...))
 	}
 	return nil
 }
@@ -3268,8 +3275,10 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	if (!selfClean || sid != m.sid) && hasInitial && initialSession.Expire > time.Now().Unix() {
 		return nil
 	}
-	if selfClean && sid == m.sid && hasInitial && len(initialSession.Info) > 0 {
-		if own, ok := m.sessionJSON.Load().([]byte); ok && len(own) > 0 && !bytes.Equal(initialSession.Info, own) {
+	if selfClean && sid == m.sid {
+		own, _ := m.sessionJSON.Load().([]byte)
+		if len(own) == 0 || !hasInitial || len(initialSession.Info) == 0 ||
+			!bytes.Equal(initialSession.Info, own) || initialSession.Expire > m.expireTime()+5 {
 			return nil
 		}
 	}

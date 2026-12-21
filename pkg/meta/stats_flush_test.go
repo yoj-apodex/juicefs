@@ -4562,6 +4562,71 @@ func TestStatsFlushCleanupEpochAndAbandonedGuards(t *testing.T) {
 	})
 }
 
+func TestStatsFlushSelfCloseRejectsPartialOrForeignMetadata(t *testing.T) {
+	t.Run("partial info", func(t *testing.T) {
+		conf := DefaultConf()
+		conf.NoBGJob = true
+		b, km := newStatsFlushTestMeta(t, conf)
+		const sid = uint64(91)
+		b.sid, km.sid = sid, sid
+		km.localStatsSession.Store(false)
+		if err := km.doNewSession([]byte(`{"local":true}`), false); err != nil {
+			t.Fatal(err)
+		}
+		const ino Ino = 7777
+		if err := km.txn(Background(), func(tx *kvTxn) error {
+			tx.set(km.sessionKey(sid), km.packInt64(time.Now().Add(time.Hour).Unix()))
+			tx.delete(km.sessionInfoKey(sid))
+			tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1}))
+			tx.set(km.sustainedKey(sid, ino), []byte{1})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CloseSession(); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := km.get(km.sessionKey(sid)); err != nil || len(v) == 0 {
+			t.Fatalf("partial-info self-clean deleted session row: %v err=%v", v, err)
+		}
+		if v, err := km.get(km.sustainedKey(sid, ino)); err != nil || len(v) == 0 {
+			t.Fatalf("partial-info self-clean deleted sustained key: %v err=%v", v, err)
+		}
+	})
+	t.Run("refreshed expiry", func(t *testing.T) {
+		conf := DefaultConf()
+		conf.NoBGJob = true
+		b, km := newStatsFlushTestMeta(t, conf)
+		const sid = uint64(95)
+		b.sid, km.sid = sid, sid
+		km.localStatsSession.Store(false)
+		if err := km.doNewSession([]byte(`{"local":true}`), false); err != nil {
+			t.Fatal(err)
+		}
+		const ino Ino = 7779
+		if err := km.txn(Background(), func(tx *kvTxn) error {
+			tx.set(km.sessionKey(sid), km.packInt64(time.Now().Add(time.Hour).Unix()))
+			tx.set(km.inodeKey(ino), km.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1}))
+			tx.set(km.sustainedKey(sid, ino), []byte{1})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CloseSession(); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := km.get(km.sessionKey(sid)); err != nil || len(v) == 0 {
+			t.Fatalf("refreshed-expiry self-clean deleted session row: %v err=%v", v, err)
+		}
+		if v, err := km.get(km.sessionInfoKey(sid)); err != nil || len(v) == 0 {
+			t.Fatalf("refreshed-expiry self-clean deleted session info: %v err=%v", v, err)
+		}
+		if v, err := km.get(km.sustainedKey(sid, ino)); err != nil || len(v) == 0 {
+			t.Fatalf("refreshed-expiry self-clean deleted sustained key: %v err=%v", v, err)
+		}
+	})
+}
+
 func t115TxGet(t *testing.T, c tkvClient, key []byte) ([]byte, error) {
 	t.Helper()
 	var v []byte
