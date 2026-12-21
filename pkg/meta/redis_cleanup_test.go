@@ -1107,3 +1107,77 @@ func TestRedisCleanupLingeringGenLegacyRefresh(t *testing.T) {
 		t.Fatalf("legacy refresh with lingering gen lost score: %v err=%v", score, err)
 	}
 }
+
+func TestRedisCleanupWatchKeysScoped(t *testing.T) {
+	t.Run("modern", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		m.conf.Heartbeat = 12 * time.Second
+		const sid = uint64(86)
+		ssid := strconv.FormatUint(sid, 10)
+		ctx := Background()
+		expire := time.Now().Add(-time.Hour).Unix()
+		if err := m.rdb.HSet(ctx, m.sessionInfos(), ssid, `{"new":true}`).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.ZAdd(ctx, m.allSessions(), redis.Z{Score: float64(expire), Member: ssid}).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.Set(ctx, m.sessionGenKey(sid), fmt.Sprintf("%d-1-1-%d", time.Now().UnixNano(), expire), 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+		const ino Ino = 135
+		lk := m.flockKey(ino)
+		if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+			t.Fatal(err)
+		}
+		srv.db.mu.Lock()
+		srv.watched = nil
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range srv.watchedKeys() {
+			if k == m.sessionInfos() || k == m.allSessions() || k == legacySessions {
+				t.Fatalf("modern cleanup watched shared key %q", k)
+			}
+		}
+	})
+	t.Run("legacy", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(87)
+		ssid := strconv.FormatUint(sid, 10)
+		ctx := Background()
+		if err := m.rdb.ZAdd(ctx, legacySessions, redis.Z{Score: float64(time.Now().Add(-time.Hour).Unix()), Member: ssid}).Err(); err != nil {
+			t.Fatal(err)
+		}
+		const ino Ino = 136
+		lk := m.flockKey(ino)
+		if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+			t.Fatal(err)
+		}
+		srv.db.mu.Lock()
+		srv.watched = nil
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		var sawLegacy bool
+		for _, k := range srv.watchedKeys() {
+			if k == m.sessionInfos() || k == m.allSessions() {
+				t.Fatalf("legacy cleanup watched hot heartbeat key %q", k)
+			}
+			if k == legacySessions {
+				sawLegacy = true
+			}
+		}
+		if !sawLegacy {
+			t.Fatal("legacy cleanup did not watch legacySessions")
+		}
+	})
+}

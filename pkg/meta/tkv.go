@@ -1878,36 +1878,25 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		if !epochOK() {
 			return true
 		}
-		keys := [][]byte{m.sessionKey(sid), m.sessionInfoKey(sid)}
-		if hasLegacy {
-			keys = append(keys, m.legacySessionKey(sid))
-		}
-		vals := tx.gets(keys...)
-		curSess, curInfo := vals[0], vals[1]
-		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo) {
+		vals := tx.gets(m.sessionKey(sid), m.sessionInfoKey(sid), m.legacySessionKey(sid))
+		curSess, curInfo, curLegacy := vals[0], vals[1], vals[2]
+		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo) ||
+			!bytes.Equal(curLegacy, initialLegacy) {
 			return true
 		}
-		if hasLegacy {
-			curLegacy := vals[2]
-			if !bytes.Equal(curLegacy, initialLegacy) {
-				return true
-			}
-			if touch {
-				if len(curLegacy) > 0 {
-					tx.set(m.legacySessionKey(sid), curLegacy)
-				} else {
-					tx.delete(m.legacySessionKey(sid))
-				}
-			}
-		}
 		if touch {
-			// Include the session key in the write set so backends that only
-			// detect write-write conflicts (TiKV) retry when the session is
-			// refreshed or recreated concurrently.
+			// Include the session and legacy-session keys in the write set so
+			// backends that only detect write-write conflicts (TiKV) retry when
+			// a session (or legacy session) is refreshed or created concurrently.
 			if len(curSess) > 0 {
 				tx.set(m.sessionKey(sid), curSess)
 			} else {
 				tx.delete(m.sessionKey(sid))
+			}
+			if len(curLegacy) > 0 {
+				tx.set(m.legacySessionKey(sid), curLegacy)
+			} else {
+				tx.delete(m.legacySessionKey(sid))
 			}
 		}
 		return false

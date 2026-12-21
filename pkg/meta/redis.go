@@ -453,7 +453,7 @@ func (m *redisMeta) doNewSession(sinfo []byte, update bool) error {
 	_, err := m.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.ZAdd(ctx, m.allSessions(), redis.Z{Score: float64(expire), Member: ssid})
 		pipe.HSet(ctx, m.sessionInfos(), ssid, sinfo)
-		pipe.Set(ctx, m.sessionGenKey(m.sid), newRedisSessionGen(), redisSessionGenTTL(expire))
+		pipe.Set(ctx, m.sessionGenKey(m.sid), newRedisSessionGen(expire), redisSessionGenTTL(expire))
 		m.genLog(ctx, pipe, time.Now(), "NEWSESSION(%d,%d,%s)", m.sid, expire, logEncode(sinfo))
 		return nil
 	})
@@ -809,15 +809,19 @@ func (m *redisMeta) sessionGenKey(sid uint64) string {
 
 var redisSessionGenSeq atomic.Uint64
 
-func newRedisSessionGen() string {
-	return fmt.Sprintf("%d-%d-%d", time.Now().UnixNano(), os.Getpid(), redisSessionGenSeq.Add(1))
+func newRedisSessionGen(expire ...int64) string {
+	var exp int64
+	if len(expire) > 0 {
+		exp = expire[0]
+	}
+	return fmt.Sprintf("%d-%d-%d-%d", time.Now().UnixNano(), os.Getpid(), redisSessionGenSeq.Add(1), exp)
 }
 
 func redisSessionGenTTL(expire int64) time.Duration {
-	if ttl := time.Until(time.Unix(expire, 0)) + time.Minute; ttl > 0 {
+	if ttl := time.Until(time.Unix(expire, 0)) + 10*time.Minute; ttl > 0 {
 		return ttl
 	}
-	return time.Minute
+	return 10 * time.Minute
 }
 
 func (m *redisMeta) sliceRefs() string {
@@ -2992,20 +2996,25 @@ type redisPipeliner interface {
 }
 
 func (m *redisMeta) sessionGenTrusted(s redisSessionSnapshot) bool {
-	if !s.hasGen || !s.hasScore || m.conf.Heartbeat <= 0 {
+	if !s.hasGen || !s.hasScore {
 		return false
 	}
-	i := bytes.IndexByte(s.gen, '-')
-	if i <= 0 {
-		return false
+	parts := bytes.Split(s.gen, []byte("-"))
+	if len(parts) == 4 {
+		expire, err := strconv.ParseInt(string(parts[3]), 10, 64)
+		return err == nil && expire > 0 && s.score == float64(expire)
 	}
-	ns, err := strconv.ParseInt(string(s.gen[:i]), 10, 64)
-	if err != nil || ns <= 0 {
-		return false
+	if len(parts) == 3 && m.conf.Heartbeat > 0 {
+		// Compatibility with the original timestamp-only token format.
+		ns, err := strconv.ParseInt(string(parts[0]), 10, 64)
+		if err != nil || ns <= 0 {
+			return false
+		}
+		expected := float64(ns)/1e9 + (m.conf.Heartbeat * 5).Seconds()
+		diff := s.score - expected
+		return diff >= -5 && diff <= 5
 	}
-	expected := float64(ns)/1e9 + (m.conf.Heartbeat * 5).Seconds()
-	diff := s.score - expected
-	return diff >= -5 && diff <= 5
+	return false
 }
 
 func (m *redisMeta) sessionGuardWatchKeys(sid uint64, initial *redisSessionSnapshot) []string {
@@ -3013,8 +3022,15 @@ func (m *redisMeta) sessionGuardWatchKeys(sid uint64, initial *redisSessionSnaps
 	if initial == nil || !m.sessionGenTrusted(*initial) {
 		// Sessions written by older clients (or with a lingering generation
 		// key from an earlier mount) may have info/expiry refreshed without
-		// updating the generation key; watch the shared keys for those.
-		keys = append(keys, m.sessionInfos(), m.allSessions())
+		// updating the generation key; watch only the shared keys that such
+		// a session actually uses. Pure legacy sessions only touch
+		// legacySessions, not the hot heartbeat hash/zset.
+		if initial == nil || initial.hasInfo || (!initial.hasScore && !initial.hasLegacy) {
+			keys = append(keys, m.sessionInfos())
+		}
+		if initial == nil || initial.hasScore || (!initial.hasInfo && !initial.hasLegacy) {
+			keys = append(keys, m.allSessions())
+		}
 	}
 	if initial != nil && initial.hasLegacy && m.prefix == "" {
 		keys = append(keys, legacySessions)
@@ -3407,7 +3423,7 @@ func (m *redisMeta) doRefreshSession() error {
 			Score:  float64(expire),
 			Member: ssid,
 		})
-		pipe.Set(ctx, m.sessionGenKey(m.sid), newRedisSessionGen(), redisSessionGenTTL(expire))
+		pipe.Set(ctx, m.sessionGenKey(m.sid), newRedisSessionGen(expire), redisSessionGenTTL(expire))
 		return nil
 	})
 	if err == nil && created.Val() {
