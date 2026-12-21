@@ -1837,17 +1837,22 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	// Remember the session row as it was when cleanup started. If it is
 	// created or refreshed while cleanup scans locks/inodes, cleanup must not
 	// delete the newer session's row, locks or sustained inodes.
-	vals, err := m.getKeysRetry(m.sessionKey(sid), m.sessionInfoKey(sid))
+	vals, err := m.getKeysRetry(m.sessionKey(sid), m.sessionInfoKey(sid), m.legacySessionKey(sid))
 	if err != nil {
 		return err
 	}
 	if !epochOK() {
 		return nil
 	}
-	initialSess, initialInfo := vals[0], vals[1]
+	initialSess, initialInfo, initialLegacy := vals[0], vals[1], vals[2]
+	hasLegacy := len(initialLegacy) > 0
 	if (!selfClean || sid != m.sid) && len(initialSess) > 0 && (len(initialSess) != 8 || m.parseInt64(initialSess) > time.Now().Unix()) {
 		// Refreshed, reused or unknown-format before cleanup started; the
 		// snapshot is not a stale session and must be left alone.
+		return nil
+	}
+	if (!selfClean || sid != m.sid) && hasLegacy && (len(initialLegacy) != 8 || m.parseInt64(initialLegacy) >= time.Now().Add(-5*time.Minute).Unix()) {
+		// Legacy (SH) sessions are stale only after five minutes past expiry.
 		return nil
 	}
 	if selfClean && sid == m.sid {
@@ -1857,6 +1862,9 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		// per-transaction session guard.
 		own, _ := m.sessionJSON.Load().([]byte)
 		if len(own) == 0 {
+			return nil
+		}
+		if hasLegacy && (len(initialLegacy) != 8 || m.parseInt64(initialLegacy) >= time.Now().Add(-5*time.Minute).Unix()) {
 			return nil
 		}
 		if len(initialSess) != 0 || len(initialInfo) != 0 {
@@ -1870,10 +1878,27 @@ func (m *kvMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		if !epochOK() {
 			return true
 		}
-		vals := tx.gets(m.sessionKey(sid), m.sessionInfoKey(sid))
+		keys := [][]byte{m.sessionKey(sid), m.sessionInfoKey(sid)}
+		if hasLegacy {
+			keys = append(keys, m.legacySessionKey(sid))
+		}
+		vals := tx.gets(keys...)
 		curSess, curInfo := vals[0], vals[1]
 		if !bytes.Equal(curSess, initialSess) || !bytes.Equal(curInfo, initialInfo) {
 			return true
+		}
+		if hasLegacy {
+			curLegacy := vals[2]
+			if !bytes.Equal(curLegacy, initialLegacy) {
+				return true
+			}
+			if touch {
+				if len(curLegacy) > 0 {
+					tx.set(m.legacySessionKey(sid), curLegacy)
+				} else {
+					tx.delete(m.legacySessionKey(sid))
+				}
+			}
 		}
 		if touch {
 			// Include the session key in the write set so backends that only

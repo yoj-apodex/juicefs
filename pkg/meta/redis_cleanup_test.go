@@ -160,8 +160,8 @@ func (s *fakeRedisServer) serve(conn net.Conn) {
 			s.db.mu.Unlock()
 			inMulti, queue, watched = false, nil, make(map[string]uint64)
 		case "DISCARD":
-			// DISCARD drops the queued transaction but keeps WATCH active.
-			inMulti, queue = false, nil
+			// DISCARD unwatches all keys and drops the queued transaction.
+			inMulti, queue, watched = false, nil, make(map[string]uint64)
 			reply = "+OK\r\n"
 		case "MULTI":
 			inMulti, queue = true, nil
@@ -891,8 +891,21 @@ func TestRedisCleanupMissingSessionRowCleansOrphanLocks(t *testing.T) {
 	if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
 		t.Fatal(err)
 	}
+	const sinode Ino = 128
+	if err := m.rdb.Set(ctx, m.inodeKey(sinode), string(m.marshal(&Attr{Typ: TypeFile, Mode: 0644, Length: 0, Nlink: 1})), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.rdb.SAdd(ctx, m.sustained(sid), strconv.FormatUint(uint64(sinode), 10)).Err(); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.doCleanStaleSession(sid); err != nil {
 		t.Fatal(err)
+	}
+	if v, err := m.rdb.Get(ctx, m.inodeKey(sinode)).Result(); err != redis.Nil || v != "" {
+		t.Fatalf("missing-row self-clean left sustained inode: %q err=%v", v, err)
+	}
+	if members, err := m.rdb.SMembers(ctx, m.sustained(sid)).Result(); err != nil || len(members) != 0 {
+		t.Fatalf("missing-row self-clean left sustained members: %v err=%v", members, err)
 	}
 	if fields, err := m.rdb.HKeys(ctx, lk).Result(); err != nil || len(fields) != 0 {
 		t.Fatalf("missing-row self-clean left lock fields: %v err=%v", fields, err)
@@ -900,4 +913,94 @@ func TestRedisCleanupMissingSessionRowCleansOrphanLocks(t *testing.T) {
 	if members, err := m.rdb.SMembers(ctx, m.lockedKey(sid)).Result(); err != nil || len(members) != 0 {
 		t.Fatalf("missing-row self-clean left locked index: %v err=%v", members, err)
 	}
+}
+
+func TestRedisCleanupLegacyFreshAndRefresh(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) {
+		m, _ := newFakeRedisMeta(t)
+		const sid = uint64(80)
+		ssid := strconv.FormatUint(sid, 10)
+		ctx := Background()
+		if err := m.rdb.ZAdd(ctx, legacySessions, redis.Z{Score: float64(time.Now().Add(-time.Minute).Unix()), Member: ssid}).Err(); err != nil {
+			t.Fatal(err)
+		}
+		const ino Ino = 130
+		lk := m.flockKey(ino)
+		if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := m.rdb.HGet(ctx, lk, ssid+"_1").Result(); err != nil || v != "0" {
+			t.Fatalf("fresh legacy session lost lock field: %q err=%v", v, err)
+		}
+		if _, err := m.rdb.ZScore(ctx, legacySessions, ssid).Result(); err != nil {
+			t.Fatalf("fresh legacy session score removed: %v", err)
+		}
+	})
+	t.Run("refreshed during lock cleanup", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(81)
+		ssid := strconv.FormatUint(sid, 10)
+		ctx := Background()
+		if err := m.rdb.ZAdd(ctx, legacySessions, redis.Z{Score: float64(time.Now().Add(-time.Hour).Unix()), Member: ssid}).Err(); err != nil {
+			t.Fatal(err)
+		}
+		const ino Ino = 131
+		lk := m.flockKey(ino)
+		if err := m.rdb.HSet(ctx, lk, ssid+"_1", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.rdb.SAdd(ctx, m.lockedKey(sid), lk).Err(); err != nil {
+			t.Fatal(err)
+		}
+		srv.db.mu.Lock()
+		var injected bool
+		srv.db.onCmd = func(args []string) {
+			if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == lk {
+				injected = true
+				srv.zsetLocked(legacySessions)[ssid] = float64(time.Now().Add(time.Hour).Unix())
+				srv.touchLocked(legacySessions)
+			}
+		}
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := m.rdb.HGet(ctx, lk, ssid+"_1").Result(); err != nil || v != "0" {
+			t.Fatalf("refreshed legacy session lost lock field: %q err=%v", v, err)
+		}
+		if _, err := m.rdb.ZScore(ctx, legacySessions, ssid).Result(); err != nil {
+			t.Fatalf("refreshed legacy session score removed: %v", err)
+		}
+	})
+	t.Run("refreshed during final cleanup", func(t *testing.T) {
+		m, srv := newFakeRedisMeta(t)
+		const sid = uint64(82)
+		ssid := strconv.FormatUint(sid, 10)
+		ctx := Background()
+		if err := m.rdb.ZAdd(ctx, legacySessions, redis.Z{Score: float64(time.Now().Add(-time.Hour).Unix()), Member: ssid}).Err(); err != nil {
+			t.Fatal(err)
+		}
+		srv.db.mu.Lock()
+		var injected bool
+		srv.db.onCmd = func(args []string) {
+			if !injected && strings.ToUpper(args[0]) == "HDEL" && len(args) > 1 && args[1] == m.sessionInfos() {
+				injected = true
+				srv.zsetLocked(legacySessions)[ssid] = float64(time.Now().Add(time.Hour).Unix())
+				srv.touchLocked(legacySessions)
+			}
+		}
+		srv.db.mu.Unlock()
+		if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.rdb.ZScore(ctx, legacySessions, ssid).Result(); err != nil {
+			t.Fatalf("legacy session refreshed during final cleanup removed: %v", err)
+		}
+	})
 }

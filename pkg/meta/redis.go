@@ -2961,12 +2961,14 @@ func (m *redisMeta) doCleanStaleSessionAbandon(sid uint64, epoch uint64, abandon
 }
 
 type redisSessionSnapshot struct {
-	gen      []byte
-	hasGen   bool
-	info     []byte
-	hasInfo  bool
-	score    float64
-	hasScore bool
+	gen         []byte
+	hasGen      bool
+	info        []byte
+	hasInfo     bool
+	score       float64
+	hasScore    bool
+	legacyScore float64
+	hasLegacy   bool
 }
 
 func (s redisSessionSnapshot) changed(cur redisSessionSnapshot) bool {
@@ -2977,6 +2979,9 @@ func (s redisSessionSnapshot) changed(cur redisSessionSnapshot) bool {
 		return true
 	}
 	if s.hasScore != cur.hasScore || (s.hasScore && s.score != cur.score) {
+		return true
+	}
+	if s.hasLegacy != cur.hasLegacy || (s.hasLegacy && s.legacyScore != cur.legacyScore) {
 		return true
 	}
 	return false
@@ -2993,6 +2998,9 @@ func (m *redisMeta) sessionGuardWatchKeys(sid uint64, initial *redisSessionSnaps
 		// shared session keys so their refreshes are still detected.
 		keys = append(keys, m.sessionInfos(), m.allSessions())
 	}
+	if initial != nil && initial.hasLegacy && m.prefix == "" {
+		keys = append(keys, legacySessions)
+	}
 	return keys
 }
 
@@ -3004,13 +3012,14 @@ func (m *redisMeta) readRedisSessionStateBatch(ctx Context, rds redisPipeliner, 
 	inodeExists = make([]bool, len(inodeKeys))
 	owners = make([][]string, len(lockKeys))
 	var genCmd, infoCmd *redis.StringCmd
-	var scoreCmd *redis.FloatCmd
+	var scoreCmd, legacyCmd *redis.FloatCmd
 	inodeCmds := make([]*redis.StringCmd, len(inodeKeys))
 	lockCmds := make([]*redis.StringSliceCmd, len(lockKeys))
 	_, perr := rds.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		genCmd = pipe.Get(ctx, m.sessionGenKey(sid))
 		infoCmd = pipe.HGet(ctx, m.sessionInfos(), ssid)
 		scoreCmd = pipe.ZScore(ctx, m.allSessions(), ssid)
+		legacyCmd = pipe.ZScore(ctx, legacySessions, ssid)
 		for i, k := range inodeKeys {
 			inodeCmds[i] = pipe.Get(ctx, k)
 		}
@@ -3034,6 +3043,11 @@ func (m *redisMeta) readRedisSessionStateBatch(ctx Context, rds redisPipeliner, 
 	}
 	if v, e := scoreCmd.Result(); e == nil {
 		snap.hasScore, snap.score = true, v
+	} else if e != redis.Nil {
+		return snap, nil, nil, nil, e
+	}
+	if v, e := legacyCmd.Result(); e == nil {
+		snap.hasLegacy, snap.legacyScore = true, v
 	} else if e != redis.Nil {
 		return snap, nil, nil, nil, e
 	}
@@ -3094,6 +3108,9 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 	if (!selfClean || sid != m.sid) && initial.hasScore && initial.score > float64(time.Now().Unix()) {
 		return nil
 	}
+	if (!selfClean || sid != m.sid) && initial.hasLegacy && initial.legacyScore > float64(time.Now().Add(-5*time.Minute).Unix()) {
+		return nil
+	}
 	if selfClean && sid == m.sid {
 		// Fail closed if session state is present: only clean our own session
 		// when gen/info/expiry match exactly. If all state is absent (stale
@@ -3101,6 +3118,9 @@ func (m *redisMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abando
 		// entries under the per-transaction session guard.
 		own, _ := m.sessionJSON.Load().([]byte)
 		if len(own) == 0 {
+			return nil
+		}
+		if initial.hasLegacy && initial.legacyScore > float64(time.Now().Add(-5*time.Minute).Unix()) {
 			return nil
 		}
 		if initial.hasGen || initial.hasInfo || initial.hasScore {

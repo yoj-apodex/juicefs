@@ -3261,9 +3261,11 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	}
 	var initialSession session2
 	var hasInitial bool
+	var initialLegacy session
+	var hasLegacy, hasLegacyTable bool
 	if err := m.simpleTxn(Background(), func(ses *xorm.Session) error {
-		hasInitial = false
-		initialSession = session2{}
+		hasInitial, hasLegacy, hasLegacyTable = false, false, false
+		initialSession, initialLegacy = session2{}, session{}
 		cur := session2{Sid: sid}
 		ok, err := ses.Get(&cur)
 		if err != nil {
@@ -3273,6 +3275,22 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 			initialSession = cur
 			hasInitial = true
 		}
+		exists, err := ses.IsTableExist(&session{})
+		if err != nil {
+			return err
+		}
+		if exists {
+			hasLegacyTable = true
+			lrow := session{Sid: sid}
+			lok, err := ses.Get(&lrow)
+			if err != nil {
+				return err
+			}
+			if lok {
+				initialLegacy = lrow
+				hasLegacy = true
+			}
+		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("read session %d: %s", sid, err)
@@ -3280,9 +3298,15 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 	if (!selfClean || sid != m.sid) && hasInitial && initialSession.Expire > time.Now().Unix() {
 		return nil
 	}
+	if (!selfClean || sid != m.sid) && hasLegacy && initialLegacy.Heartbeat > time.Now().Add(-5*time.Minute).Unix() {
+		return nil
+	}
 	if selfClean && sid == m.sid {
 		own, _ := m.sessionJSON.Load().([]byte)
 		if len(own) == 0 {
+			return nil
+		}
+		if hasLegacy && initialLegacy.Heartbeat > time.Now().Add(-5*time.Minute).Unix() {
 			return nil
 		}
 		// A present row must be exactly ours; an absent row (already cleaned)
@@ -3310,6 +3334,19 @@ func (m *dbMeta) doCleanStaleSessionInternal(sid uint64, epoch uint64, abandoned
 		}
 		if ok && (cur.Expire != initialSession.Expire || !bytes.Equal(cur.Info, initialSession.Info)) {
 			return true, nil
+		}
+		if hasLegacyTable {
+			lcur := session{Sid: sid}
+			lok, err := q.Get(&lcur)
+			if err != nil {
+				return false, err
+			}
+			if lok != hasLegacy {
+				return true, nil
+			}
+			if lok && (lcur.Heartbeat != initialLegacy.Heartbeat || !bytes.Equal(lcur.Info, initialLegacy.Info)) {
+				return true, nil
+			}
 		}
 		return false, nil
 	}

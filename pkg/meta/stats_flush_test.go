@@ -4696,3 +4696,28 @@ func TestStatsFlushSelfCloseMissingSessionRowCleansOrphanLocks(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsFlushCleanupLegacyFreshSessionPreserved(t *testing.T) {
+	conf := DefaultConf()
+	conf.NoBGJob = true
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(196)
+	const ino Ino = 132
+	flKey := km.flockKey(ino)
+	if err := km.txn(Background(), func(tx *kvTxn) error {
+		tx.set(km.legacySessionKey(sid), km.packInt64(time.Now().Add(-time.Minute).Unix()))
+		tx.set(flKey, marshalFlock(map[lockOwner]byte{{sid, 1}: 1}))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := km.doCleanStaleSessionEpoch(sid, km.sessionEpoch.Load()); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := km.get(flKey); err != nil || len(v) == 0 {
+		t.Fatalf("fresh legacy session lost flock: %v err=%v", v, err)
+	}
+	if v, err := km.get(km.legacySessionKey(sid)); err != nil || len(v) == 0 {
+		t.Fatalf("fresh legacy session key removed: %v err=%v", v, err)
+	}
+}

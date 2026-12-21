@@ -649,3 +649,43 @@ func TestSQLCleanupMissingSessionRowCleansOrphanLocks(t *testing.T) {
 		t.Fatalf("update doNewSession did not recreate missing session row: rows=%d", len(rows))
 	}
 }
+
+func TestSQLCleanupLegacyFreshSessionPreserved(t *testing.T) {
+	mc, err := newSQLMeta("sqlite3", filepath.Join(t.TempDir(), "jfs-legacy-cleanup.db"), testConfig())
+	if err != nil {
+		t.Fatalf("newSQLMeta: %s", err)
+	}
+	m := mc.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if err := m.doInit(&Format{Name: "test"}, true); err != nil {
+		t.Fatalf("doInit: %s", err)
+	}
+	if err := m.syncTable(new(session)); err != nil {
+		t.Fatalf("create legacy session table: %s", err)
+	}
+	const sid = uint64(197)
+	if err := m.txn(func(s *xorm.Session) error {
+		if err := mustInsert(s, &session{Sid: sid, Heartbeat: time.Now().Unix(), Info: []byte(`{"old":true}`)}); err != nil {
+			return err
+		}
+		return mustInsert(s, &flock{Inode: 133, Sid: sid, Owner: 1, Ltype: 1})
+	}); err != nil {
+		t.Fatalf("seed legacy session: %s", err)
+	}
+	if err := m.doCleanStaleSessionEpoch(sid, m.sessionEpoch.Load()); err != nil {
+		t.Fatal(err)
+	}
+	var rows []session
+	var flocks []flock
+	if err := m.simpleTxn(Background(), func(s *xorm.Session) error {
+		if err := s.Where("sid=?", sid).Find(&rows); err != nil {
+			return err
+		}
+		return s.Where("sid=?", sid).Find(&flocks)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || len(flocks) != 1 {
+		t.Fatalf("fresh legacy session state removed: rows=%d flocks=%d", len(rows), len(flocks))
+	}
+}
