@@ -333,11 +333,14 @@ type baseMeta struct {
 	usedInodesG  prometheus.Gauge
 	totalSpaceG  prometheus.Gauge
 	totalInodesG prometheus.Gauge
-	txDist       prometheus.Histogram
-	txRestart    *prometheus.CounterVec
-	opDist       prometheus.Histogram
-	opCount      *prometheus.CounterVec
-	opDuration   *prometheus.CounterVec
+	// statsRecalibrationPendingG counts durable pending recalibration records
+	// written when an unconfirmed stats delta loses its dedup evidence.
+	statsRecalibrationPendingG prometheus.Gauge
+	txDist                     prometheus.Histogram
+	txRestart                  *prometheus.CounterVec
+	opDist                     prometheus.Histogram
+	opCount                    *prometheus.CounterVec
+	opDuration                 *prometheus.CounterVec
 
 	// Subdir info metric
 	subdirInfoG *prometheus.GaugeVec
@@ -406,6 +409,10 @@ func newBaseMeta(addr string, conf *Config) *baseMeta {
 		totalInodesG: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "total_inodes",
 			Help: "Total number of inodes.",
+		}),
+		statsRecalibrationPendingG: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "stats_recalibration_pending",
+			Help: "Number of stats counter deltas awaiting manual recalibration after dedup evidence was lost.",
 		}),
 		txDist: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "transaction_durations_histogram_seconds",
@@ -554,6 +561,7 @@ func (m *baseMeta) InitSharedMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(m.usedInodesG)
 	reg.MustRegister(m.totalSpaceG)
 	reg.MustRegister(m.totalInodesG)
+	reg.MustRegister(m.statsRecalibrationPendingG)
 	reg.MustRegister(m.dirQuotaMaxSpaceG)
 	reg.MustRegister(m.dirQuotaMaxInodesG)
 	reg.MustRegister(m.dirQuotaUsedSpaceG)

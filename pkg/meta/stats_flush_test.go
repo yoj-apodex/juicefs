@@ -28,6 +28,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // overrideStatsFlushDelay replaces statsFlushDelay for the duration of a test.
@@ -2638,8 +2640,8 @@ func TestStatsFlushCleanupTransactionsBounded(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("cleanupStatsAck did not return within timeout; cleanup retries unbounded")
 	}
-	if got, want := client.calls.Load(), int64(statsFlushRetries+2); got > want {
-		t.Fatalf("cleanup txn calls = %d, want <= %d (lease acquire + scan + bounded release retries)", got, want)
+	if got, want := client.calls.Load(), int64(2*statsFlushRetries+1); got > want {
+		t.Fatalf("cleanup txn calls = %d, want <= %d (lease acquire + bounded cursor/scan + bounded release retries)", got, want)
 	}
 }
 
@@ -4926,5 +4928,311 @@ func TestStatsFlushReviveRetriesUncommittedPendingOnce(t *testing.T) {
 	}
 	if in, err := km.getCounter(totalInodes); err != nil || in != 1 {
 		t.Fatalf("totalInodes after second flush=%d err=%v want 1 once", in, err)
+	}
+}
+
+// commitConflictClient runs the transaction callback against a throwaway copy
+// of the store and then fails commit with an explicit write conflict, matching
+// a backend that rejects the commit before applying any buffered write.
+type commitConflictClient struct {
+	tkvClient
+	mem   *memKV
+	calls atomic.Int64
+}
+
+func (c *commitConflictClient) txn(ctx context.Context, f func(*kvTxn) error, retry int) error {
+	c.calls.Add(1)
+	scratch := &memKV{items: c.mem.items.Clone(), temp: &kvItem{}}
+	if err := scratch.txn(ctx, f, retry); err != nil {
+		return err
+	}
+	return errors.New("write conflict: injected commit conflict")
+}
+
+func TestStatsFlushExplicitCommitConflictDoesNotMarkMaybeCommitted(t *testing.T) {
+	oldNow := statsNow
+	oldRetries := statsFlushRetries
+	statsNow = time.Now
+	t.Cleanup(func() {
+		statsNow = oldNow
+		statsFlushRetries = oldRetries
+	})
+	statsFlushRetries = 2
+	t0 := time.Now().Truncate(time.Second)
+	statsNow = func() time.Time { return t0 }
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5411)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 1)
+	mem, ok := km.client.(*memKV)
+	if !ok {
+		t.Fatalf("memkv client type = %T", km.client)
+	}
+	conflict := &commitConflictClient{tkvClient: mem, mem: mem}
+	km.client = conflict
+	km.doFlushStats()
+	km.client = mem
+	if km.statsSpacePending != 4096 || km.statsInodesPending != 1 {
+		t.Fatalf("pending after explicit conflicts = %d/%d, want 4096/1", km.statsSpacePending, km.statsInodesPending)
+	}
+	if km.statsSpaceMaybeCommitted || km.statsInodesMaybeCommitted {
+		t.Fatalf("explicit commit conflict marked maybeCommitted")
+	}
+	if conflict.calls.Load() < 2 {
+		t.Fatalf("commit conflict attempts = %d, want retries", conflict.calls.Load())
+	}
+	if v, err := km.getCounter(usedSpace); err != nil || v != 0 {
+		t.Fatalf("usedSpace after conflicts = %d err=%v, want 0", v, err)
+	}
+
+	// Past the token expiry window the definitely uncommitted delta must be
+	// retried once with a fresh token instead of being reported as uncertain.
+	statsNow = func() time.Time { return t0.Add(2*statsAckStaleGrace + 2*time.Hour) }
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("usedSpace after expired conflict retry = %d err=%v, want 4096 once", v, err)
+	}
+	if v, err := km.getCounter(totalInodes); err != nil || v != 1 {
+		t.Fatalf("totalInodes after expired conflict retry = %d err=%v, want 1 once", v, err)
+	}
+	if km.statsSpacePending != 0 || km.statsInodesPending != 0 || atomic.LoadInt64(&km.newSpace) != 0 || atomic.LoadInt64(&km.newInodes) != 0 {
+		t.Fatalf("pending/new after retry = %d/%d/%d/%d, want 0", km.statsSpacePending, km.statsInodesPending, km.newSpace, km.newInodes)
+	}
+}
+
+func TestStatsFlushTokenUsesStatsClockOnRotation(t *testing.T) {
+	oldNow := statsNow
+	t.Cleanup(func() { statsNow = oldNow })
+	t0 := time.Now().Truncate(time.Second)
+	statsNow = func() time.Time { return t0 }
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5412)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	km.client = &failingClient{tkvClient: mem, memClient: mem, errs: 1000}
+	km.doFlushStats()
+	km.client = mem
+	if km.statsSpacePending != 4096 {
+		t.Fatalf("setup pending = %d, want 4096", km.statsSpacePending)
+	}
+	oldToken := km.statsSpaceToken
+	if got, want := statsTokenTime(oldToken), t0.Unix()&((1<<34)-1); got != want {
+		t.Fatalf("initial token timestamp = %d, want %d", got, want)
+	}
+
+	t1 := t0.Add(2*statsAckStaleGrace + 2*time.Hour)
+	statsNow = func() time.Time { return t1 }
+	unc := &uncertainClient{tkvClient: mem, memClient: mem}
+	km.client = unc
+	km.doFlushStats()
+	km.client = mem
+	if km.statsSpacePending != 4096 {
+		t.Fatalf("pending after ambiguous rotated commit = %d, want 4096", km.statsSpacePending)
+	}
+	newToken := km.statsSpaceToken
+	if newToken == oldToken {
+		t.Fatalf("token was not rotated after expiry")
+	}
+	if got, want := statsTokenTime(newToken), t1.Unix()&((1<<34)-1); got != want {
+		t.Fatalf("rotated token timestamp = %d, want %d", got, want)
+	}
+	if statsTokenExpired(newToken, statsNow()) {
+		t.Fatalf("fresh rotated token is already expired under statsNow")
+	}
+	if !km.statsSpaceMaybeCommitted {
+		t.Fatalf("ambiguous rotated commit did not mark maybeCommitted")
+	}
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("usedSpace after ambiguous rotated commit = %d err=%v, want 4096", v, err)
+	}
+
+	// Retrying the fresh token dedups against its ack and clears pending.
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("usedSpace after rotated retry = %d err=%v, want 4096 once", v, err)
+	}
+	if km.statsSpacePending != 0 || km.statsSpaceToken != 0 || km.statsSpaceMaybeCommitted {
+		t.Fatalf("pending/token/maybeCommitted after retry = %d/%d/%v, want 0/0/false", km.statsSpacePending, km.statsSpaceToken, km.statsSpaceMaybeCommitted)
+	}
+	km.updateStats(1024, 0)
+	km.doFlushStats()
+	if v, err := km.getCounter(usedSpace); err != nil || v != 5120 {
+		t.Fatalf("usedSpace after new delta = %d err=%v, want 5120", v, err)
+	}
+}
+
+func TestStatsFlushUntilReportsUncertainError(t *testing.T) {
+	oldNow := statsNow
+	t.Cleanup(func() { statsNow = oldNow })
+	t0 := time.Now().Truncate(time.Second)
+	statsNow = func() time.Time { return t0 }
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5413)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	unc := &uncertainClient{tkvClient: mem, memClient: mem}
+	km.client = unc
+	km.doFlushStats() // committed but response lost; marks maybeCommitted
+	km.client = mem
+	if km.statsSpacePending != 4096 || !km.statsSpaceMaybeCommitted {
+		t.Fatalf("setup pending/maybeCommitted = %d/%v, want 4096/true", km.statsSpacePending, km.statsSpaceMaybeCommitted)
+	}
+	if err := km.deleteKeys(km.statsAckKey(sid, usedSpace)); err != nil {
+		t.Fatalf("delete ack: %s", err)
+	}
+	statsNow = func() time.Time { return t0.Add(2*statsAckStaleGrace + 2*time.Hour) }
+	var calibrated int
+	oldHook := statsCalibrationHook
+	statsCalibrationHook = func(string, error) { calibrated++ }
+	t.Cleanup(func() { statsCalibrationHook = oldHook })
+
+	err := km.flushStatsUntil(time.Now().Add(2 * time.Second))
+	if !errors.Is(err, errStatsFlushUncertain) {
+		t.Fatalf("flushStatsUntil with one uncertain delta = %v, want %v", err, errStatsFlushUncertain)
+	}
+	if calibrated != 1 {
+		t.Fatalf("calibration triggers = %d, want 1", calibrated)
+	}
+	if km.statsSpacePending != 0 || atomic.LoadInt64(&km.newSpace) != 0 {
+		t.Fatalf("pending/newSpace after uncertain drain = %d/%d, want 0/0", km.statsSpacePending, km.newSpace)
+	}
+	if v, err := km.getCounter(usedSpace); err != nil || v != 4096 {
+		t.Fatalf("usedSpace after uncertain drain = %d err=%v, want 4096 (not reapplied)", v, err)
+	}
+}
+
+func TestStatsFlushUncertainPersistsCalibrationRecord(t *testing.T) {
+	oldNow := statsNow
+	t.Cleanup(func() { statsNow = oldNow })
+	t0 := time.Now().Truncate(time.Second)
+	statsNow = func() time.Time { return t0 }
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	const sid = uint64(5420)
+	km.sid = sid
+	if err := km.doNewSession([]byte("{}"), false); err != nil {
+		t.Fatalf("new session: %s", err)
+	}
+	km.updateStats(4096, 0)
+	mem := km.client
+	unc := &uncertainClient{tkvClient: mem, memClient: mem}
+	km.client = unc
+	km.doFlushStats()
+	km.client = mem
+	token := km.statsSpaceToken
+	if km.statsSpacePending != 4096 || token == 0 {
+		t.Fatalf("setup pending/token = %d/%d, want 4096/nonzero", km.statsSpacePending, token)
+	}
+	if err := km.deleteKeys(km.statsAckKey(sid, usedSpace)); err != nil {
+		t.Fatalf("delete ack: %s", err)
+	}
+	t1 := t0.Add(2*statsAckStaleGrace + 2*time.Hour)
+	statsNow = func() time.Time { return t1 }
+	if err := km.flushStatsUntil(time.Now().Add(2 * time.Second)); !errors.Is(err, errStatsFlushUncertain) {
+		t.Fatalf("flushStatsUntil = %v, want %v", err, errStatsFlushUncertain)
+	}
+	calKey := km.statsCalibrationKey(sid, usedSpace, token)
+	raw, err := km.get(calKey)
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("durable calibration record %x = %v err=%v, want present", calKey, raw, err)
+	}
+	delta, recToken, ts, ok := parseStatsCalibration(raw)
+	if !ok || delta != 4096 || recToken != token || ts != t1.Unix() {
+		t.Fatalf("calibration record delta/token/ts = %d/%d/%d ok=%v, want 4096/%d/%d", delta, recToken, ts, ok, token, t1.Unix())
+	}
+	if got := testutil.ToFloat64(km.statsRecalibrationPendingG); got != 1 {
+		t.Fatalf("pending recalibration gauge after record = %v, want 1", got)
+	}
+
+	// Simulate a fresh process: a new kvMeta on the same store discovers the
+	// pending record through the regular cleanup pass and exposes the gauge.
+	restarted := &kvMeta{baseMeta: newBaseMeta("memkv", conf), client: mem, statsLocalSid: km.statsLocalSid}
+	restarted.en = restarted
+	if err := restarted.cleanupStatsAckCtx(Background()); err != nil {
+		t.Fatalf("restarted cleanup: %s", err)
+	}
+	if got := testutil.ToFloat64(restarted.statsRecalibrationPendingG); got != 1 {
+		t.Fatalf("restarted pending recalibration gauge = %v, want 1", got)
+	}
+	if v, err := restarted.get(restarted.statsCalibrationKey(sid, usedSpace, token)); err != nil || len(v) == 0 {
+		t.Fatalf("calibration record after restarted cleanup = %v err=%v, want preserved", v, err)
+	}
+}
+
+func TestStatsFlushTombstoneCleanupCursorSkipsUnknownPrefix(t *testing.T) {
+	oldNow := statsNow
+	t.Cleanup(func() { statsNow = oldNow })
+	now := time.Now().Truncate(time.Second)
+	statsNow = func() time.Time { return now }
+
+	conf := DefaultConf()
+	_, km := newStatsFlushTestMeta(t, conf)
+	oldTs := now.Add(-statsAckStaleGrace - time.Hour).Unix()
+	unknownKey := func(i int) []byte {
+		k := km.fmtKey("XFE", uint64(oldTs-1), uint64(900000+i))
+		return append(k, []byte("v2")...)
+	}
+	for i := 0; i < statsAckExpiredVisitBudget; i++ {
+		if err := km.setValue(unknownKey(i), []byte{1}); err != nil {
+			t.Fatalf("set unknown XFE %d: %s", i, err)
+		}
+	}
+	const sid = uint64(900001)
+	setTestTombstone(t, km, sid, oldTs)
+
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("first cleanup: %s", err)
+	}
+	// Pass one is spent entirely on the unknown entries; the normal tombstone
+	// after them remains and the wrap cursor must be persisted.
+	if v, err := km.get(km.statsAckTombstoneKey(sid)); err != nil || len(v) == 0 {
+		t.Fatalf("tombstone after first pass = %v err=%v, want still present", v, err)
+	}
+	cur, err := km.loadStatsCursor(Background(), "XFE", km.fmtKey("XFE"))
+	if err != nil || len(cur) == 0 {
+		t.Fatalf("persisted XFE cursor after first pass = %x err=%v, want nonempty", cur, err)
+	}
+
+	if err := km.cleanupStatsAck(); err != nil {
+		t.Fatalf("second cleanup: %s", err)
+	}
+	if v, err := km.get(km.statsAckTombstoneKey(sid)); err != nil || v != nil {
+		t.Fatalf("tombstone after second pass = %v err=%v, want deleted", v, err)
+	}
+	if v, err := km.get(km.statsTombstoneExpiryKey(oldTs, sid)); err != nil || v != nil {
+		t.Fatalf("tombstone expiry after second pass = %v err=%v, want deleted", v, err)
+	}
+	if cur, err := km.loadStatsCursor(Background(), "XFE", km.fmtKey("XFE")); err != nil || len(cur) != 0 {
+		t.Fatalf("XFE cursor after wrap = %x err=%v, want cleared", cur, err)
+	}
+	vals, err := km.scanValues(Background(), km.fmtKey("XFE"), -1, nil)
+	if err != nil {
+		t.Fatalf("scan unknown XFE: %s", err)
+	}
+	if len(vals) != statsAckExpiredVisitBudget {
+		t.Fatalf("preserved unknown XFE count = %d, want %d", len(vals), statsAckExpiredVisitBudget)
+	}
+	for _, i := range []int{0, statsAckExpiredVisitBudget - 1} {
+		if v, err := km.get(unknownKey(i)); err != nil || len(v) == 0 {
+			t.Fatalf("unknown XFE %d after cleanup = %v err=%v, want preserved", i, v, err)
+		}
 	}
 }

@@ -255,6 +255,7 @@ All keys:
   XFK...             stats ack cleanup cursor / cleanup lease
   XFL<name><sid>     recorded-session stats ack key
   XFM<name><sid>     local (record=false) session stats ack key
+  XFD<name><sid><token> stats counter delta awaiting manual recalibration
 */
 
 func (m *kvMeta) inodeKey(inode Ino) []byte {
@@ -680,7 +681,7 @@ var (
 )
 
 func newStatsFlushToken() int64 {
-	sec := time.Now().Unix() & ((1 << 34) - 1)
+	sec := statsNow().Unix() & ((1 << 34) - 1)
 	rnd := rand.Int63n(1 << 29)
 	return (sec << 29) | rnd
 }
@@ -740,6 +741,79 @@ func (m *kvMeta) statsAckKey(sid uint64, name string) []byte {
 		return m.fmtKey("XFM", name, sid)
 	}
 	return m.fmtKey("XFL", name, sid)
+}
+
+const statsCalibrationScanLimit = 256
+
+func (m *kvMeta) statsCalibrationKey(sid uint64, name string, token int64) []byte {
+	return m.fmtKey("XFD", name, sid, uint64(token))
+}
+
+func packStatsCalibration(delta, token, ts int64) []byte {
+	b := make([]byte, 24)
+	binary.BigEndian.PutUint64(b[0:8], uint64(delta))
+	binary.BigEndian.PutUint64(b[8:16], uint64(token))
+	binary.BigEndian.PutUint64(b[16:24], uint64(ts))
+	return b
+}
+
+func parseStatsCalibration(v []byte) (delta, token, ts int64, ok bool) {
+	if len(v) != 24 {
+		return 0, 0, 0, false
+	}
+	delta = int64(binary.BigEndian.Uint64(v[0:8]))
+	token = int64(binary.BigEndian.Uint64(v[8:16]))
+	ts = int64(binary.BigEndian.Uint64(v[16:24]))
+	return delta, token, ts, true
+}
+
+// recordStatsCalibration persists a dropped delta before its in-memory pending
+// state is cleared, so an operator or background task can still recalibrate the
+// counter after the process exits or restarts.
+func (m *kvMeta) recordStatsCalibration(name string, sid uint64, delta, token int64, now time.Time) error {
+	if m.conf.ReadOnly {
+		return nil
+	}
+	ctx := WrapWithTimeout(Background(), statsFlushTimeout).WithValue(txMaxRetryKey{}, statsFlushRetries)
+	defer ctx.Cancel()
+	err := m.txn(ctx, func(tx *kvTxn) error {
+		tx.set(m.statsCalibrationKey(sid, name, token), packStatsCalibration(delta, token, now.Unix()))
+		return nil
+	})
+	if err == nil && m.statsRecalibrationPendingG != nil {
+		m.statsRecalibrationPendingG.Inc()
+	}
+	return err
+}
+
+// refreshStatsCalibrationPending makes durable pending recalibrations visible
+// after a restart, both in logs and in the alertable gauge.
+func (m *kvMeta) refreshStatsCalibrationPending(ctx Context) error {
+	if m.conf.ReadOnly {
+		return nil
+	}
+	vals, err := m.scanValues(ctx, m.fmtKey("XFD"), statsCalibrationScanLimit, nil)
+	if err != nil {
+		return err
+	}
+	n := len(vals)
+	if m.statsRecalibrationPendingG != nil {
+		m.statsRecalibrationPendingG.Set(float64(n))
+	}
+	if n > 0 {
+		logger.Errorf("%d stats counter delta(s) await recalibration after losing dedup evidence; inspect XFD records and run `juicefs fsck --repair --sync-dir-stat`", n)
+		for k, v := range vals {
+			if delta, token, ts, ok := parseStatsCalibration(v); ok {
+				logger.Errorf("Pending stats recalibration: key=%x delta=%d token=%d ts=%d", []byte(k), delta, token, ts)
+			} else {
+				logger.Errorf("Pending stats recalibration: key=%x raw=%x", []byte(k), v)
+			}
+		}
+	}
+	if n >= statsCalibrationScanLimit {
+		logger.Errorf("At least %d pending stats recalibration records exist; scan XFD keys manually", n)
+	}
+	return nil
 }
 
 // isLocalStatsSid reports whether sid is this process's record=false
@@ -1249,8 +1323,10 @@ func (m *kvMeta) cleanupStatsAckCtx(ctx Context) error {
 		cleanErr = err
 	} else if passCtx.Canceled() {
 		cleanErr = passCtx.Err()
+	} else if err := m.cleanupStatsAckOrphans(passCtx, now.Unix()); err != nil {
+		cleanErr = err
 	} else {
-		cleanErr = m.cleanupStatsAckOrphans(passCtx, now.Unix())
+		cleanErr = m.refreshStatsCalibrationPending(passCtx)
 	}
 	m.finishCleanupStatsAck(passCtx, leaseToken)
 	return cleanErr
@@ -1267,10 +1343,24 @@ func mapSortedKeys(vals map[string][]byte) []string {
 
 func (m *kvMeta) cleanupStatsAckTombstones(ctx Context, cutoff, now int64) error {
 	// XFE indexes tombstones by timestamp so expired entries always sort
-	// first; no cursor is needed and churn cannot starve older entries.
+	// first. Persist a wrapping cursor because unknown-format entries inside
+	// the expiry range are intentionally preserved and could otherwise consume
+	// the whole visit budget on every pass.
 	prefix := m.fmtKey("XFE")
 	end := statsTombstoneExpiryEnd(cutoff)
-	var cursor []byte
+	loaded, err := m.loadStatsCursor(ctx, "XFE", prefix)
+	if err != nil {
+		return err
+	}
+	cursor := loaded
+	if len(cursor) > 0 && bytes.Compare(cursor, end) >= 0 {
+		cursor = nil
+	}
+	defer func() {
+		if !bytes.Equal(loaded, cursor) {
+			m.saveStatsCursorAfterPass("XFE", cursor)
+		}
+	}()
 	spent := 0
 	for spent < statsAckExpiredVisitBudget {
 		fetch := statsAckCleanupFetch
@@ -1299,6 +1389,7 @@ func (m *kvMeta) cleanupStatsAckTombstones(ctx Context, cutoff, now int64) error
 			}
 		}
 		if next == nil || visited < fetch {
+			cursor = nil
 			break
 		}
 		cursor = next
@@ -1646,9 +1737,14 @@ func (m *kvMeta) flushStatsCounter(parent Context, deadline time.Time, name stri
 	if err != nil {
 		if errors.Is(err, errStatsFlushUncertain) {
 			// The commit callback may have succeeded but its dedup record is
-			// gone, so neither applying nor silently dropping is safe. Report
-			// the delta and ask for counter recalibration, then drop it from
+			// gone, so neither applying nor silently dropping is safe. Persist
+			// the unconfirmed delta for recalibration before dropping it from
 			// memory so later deltas are not blocked behind it.
+			now := statsNow()
+			sid := m.statsAckSid()
+			if recErr := m.recordStatsCalibration(name, sid, delta, *token, now); recErr != nil {
+				logger.Errorf("Record pending stats recalibration for %s (sid=%d delta=%d token=%d): %s", name, sid, delta, *token, recErr)
+			}
 			logger.Errorf("Stats counter %s has an unconfirmed delta after its dedup window; recalibrate usage counters with `juicefs fsck --repair --sync-dir-stat`: %s", name, err)
 			statsCalibrationHook(name, err)
 			*pending = 0
@@ -1701,25 +1797,47 @@ func (m *kvMeta) flushStatsCtx(ctx Context) {
 func (m *kvMeta) flushStatsUntil(deadline time.Time) error {
 	failures := 0
 	backoff := 5 * time.Millisecond
+	var firstUncertain error
 	for {
 		if m.statsSpacePending == 0 && m.statsInodesPending == 0 &&
 			atomic.LoadInt64(&m.newSpace) == 0 && atomic.LoadInt64(&m.newInodes) == 0 {
-			return nil
+			return firstUncertain
 		}
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			if firstUncertain != nil {
+				return firstUncertain
+			}
 			return context.DeadlineExceeded
 		}
 		progress, err := m.flushStatsOnce(Background(), deadline)
 		if err != nil {
+			if errors.Is(err, errStatsFlushUncertain) {
+				// The uncertain delta was dropped from pending/newCounter, so
+				// retrying cannot fix it. Keep draining other deltas and report
+				// the first unrecoverable error once the queue is empty.
+				if firstUncertain == nil {
+					firstUncertain = err
+				}
+				continue
+			}
 			failures++
 			if deadline.IsZero() || failures > statsFlushRetries {
+				if firstUncertain != nil {
+					return firstUncertain
+				}
 				return err
 			}
 			if !time.Now().Before(deadline) {
+				if firstUncertain != nil {
+					return firstUncertain
+				}
 				return context.DeadlineExceeded
 			}
 			// Retry transient flush failures while shutdown budget remains.
 			if rem := time.Until(deadline); rem < backoff {
+				if firstUncertain != nil {
+					return firstUncertain
+				}
 				return err
 			}
 			time.Sleep(backoff)
@@ -1734,7 +1852,7 @@ func (m *kvMeta) flushStatsUntil(deadline time.Time) error {
 		failures = 0
 		backoff = 5 * time.Millisecond
 		if !progress {
-			return nil
+			return firstUncertain
 		}
 	}
 }
@@ -2644,7 +2762,9 @@ func (m *kvMeta) incrStatsCounter(ctx Context, name string, value int64, tokenp 
 		reachedCommit = true
 		return nil
 	})
-	if reachedCommit && maybeCommitted != nil {
+	if reachedCommit && maybeCommitted != nil && err != nil && !m.shouldRetry(err) {
+		// Retryable backend errors are explicit rollbacks, so the delta is
+		// definitely uncommitted; only an ambiguous error makes it uncertain.
 		*maybeCommitted = true
 	}
 	return new, err
