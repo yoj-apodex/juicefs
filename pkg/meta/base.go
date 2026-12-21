@@ -2890,12 +2890,28 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		return errors.Wrap(err, "load meta format")
 	}
 	trashAttr := Attr{Typ: TypeDirectory}
-	if strict && format.TrashDays > 0 {
-		if st := m.en.doGetAttr(ctx, TrashInode, &trashAttr); st != 0 {
+	walkTrash := format.TrashDays > 0
+	if strict {
+		// Disabling trash stops new moves but existing entries still count
+		// until background cleanup removes them.
+		st := m.en.doGetAttr(ctx, TrashInode, &trashAttr)
+		switch {
+		case st == syscall.ENOENT && !walkTrash:
+			// A volume that never enabled trash need not have a trash root.
+			// A missing root with surviving children is an incomplete tree.
+			var entries []*Entry
+			if st := m.en.doReaddir(ctx, TrashInode, 0, &entries, 1); st != 0 {
+				return st
+			}
+			if len(entries) > 0 {
+				return fmt.Errorf("trash root missing with surviving directory entries")
+			}
+		case st != 0:
 			return st
-		}
-		if !trashAttr.Full || trashAttr.Typ != TypeDirectory {
+		case !trashAttr.Full || trashAttr.Typ != TypeDirectory:
 			return syscall.EIO
+		default:
+			walkTrash = true
 		}
 	}
 	progress := utils.NewProgress(false)
@@ -2943,7 +2959,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 				walkError = true
 				logger.Errorf("Walk %s: %s", fpath, st)
 			}
-			if needSyncVolumeStat && format.TrashDays > 0 {
+			if needSyncVolumeStat && walkTrash {
 				if st := m.walk(ctx, TrashInode, "/.trash", &trashAttr, func(_ Context, ino Ino, _ string, a *Attr) {
 					recordStat(ino, a)
 				}); st != 0 {

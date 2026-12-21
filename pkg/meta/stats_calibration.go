@@ -124,6 +124,16 @@ func (m *kvMeta) Check(ctx Context, path string, opt *CheckOpt) error {
 	if path != "/" || !opt.Recursive || !opt.Repair || !opt.SyncDirStat {
 		return m.baseMeta.Check(ctx, path, opt)
 	}
+	// A detached clone already consumes space, but neither root walk
+	// can see it. Cleanup would subtract its usage again after a recount.
+	if err := m.client.simpleTxn(ctx, func(tx *kvTxn) error {
+		if tx.exist(m.fmtKey("N")) {
+			return fmt.Errorf("cannot recount usage while detached clone directories remain")
+		}
+		return nil
+	}, 0); err != nil {
+		return err
+	}
 	snapshot := make(map[string][]byte)
 	err := m.scanStatsCalibrations(ctx, func(k string, v []byte) {
 		_, token, _, ok := parseStatsCalibration(v)

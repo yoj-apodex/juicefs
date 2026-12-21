@@ -332,3 +332,144 @@ func TestStatsFlushCalibrationDanglingEntry(t *testing.T) {
 		})
 	}
 }
+
+func TestStatsFlushCalibrationTrashTransition(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		enabled, unlink, disable, link bool
+	}{
+		{name: "never enabled", link: true},
+		{name: "empty disabled", enabled: true, disable: true},
+		{name: "enabled", enabled: true, unlink: true},
+		{name: "disabled", enabled: true, unlink: true, disable: true},
+		{name: "shared hard link", enabled: true, unlink: true, link: true},
+		{name: "shared hard link after disable", enabled: true, unlink: true, disable: true, link: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, m := newStatsFlushTestMeta(t, DefaultConf())
+			ctx := Background()
+			initTrash := func(days int) {
+				t.Helper()
+				if err := m.Init(&Format{Name: "test", DirStats: true, TrashDays: days}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.enabled {
+				initTrash(1)
+			}
+			var ino, dir Ino
+			a := &Attr{}
+			check := func(st syscall.Errno) {
+				t.Helper()
+				if st != 0 {
+					t.Fatal(st)
+				}
+			}
+			check(m.Mkdir(ctx, RootInode, "d", 0755, 022, 0, &dir, a))
+			check(m.Create(ctx, dir, "f", 0644, 022, 0, &ino, a))
+			check(m.Close(ctx, ino))
+			check(m.Truncate(ctx, ino, 0, 8192, a, false))
+			if tc.link {
+				check(m.Link(ctx, ino, RootInode, "also", a))
+			}
+			if tc.unlink {
+				check(m.Unlink(ctx, dir, "f"))
+			}
+			m.FlushSession()
+			if tc.disable {
+				initTrash(0)
+			}
+			key := m.statsCalibrationKey(1, usedSpace, 1)
+			if err := m.setValue(key, packStatsCalibration(8192, 1, 1)); err != nil {
+				t.Fatal(err)
+			}
+			space, count := int64(12288), int64(2)
+			if tc.unlink {
+				space, count = 16384, 3
+			} // includes the hourly trash directory
+			verify := func() {
+				t.Helper()
+				for name, want := range map[string]int64{usedSpace: space, totalInodes: count} {
+					if n, err := m.getCounter(name); err != nil || n != want {
+						t.Fatalf("%s=%d err=%v, want %d", name, n, err, want)
+					}
+				}
+			}
+			verify()
+			opt := &CheckOpt{Repair: true, Recursive: true, SyncDirStat: true}
+			failed := func() {
+				t.Helper()
+				if err := m.Check(ctx, "/", opt); err == nil {
+					t.Fatal("incomplete recount succeeded")
+				}
+				verify()
+				if v, err := m.get(key); err != nil || len(v) == 0 {
+					t.Fatalf("lost calibration: %v", err)
+				}
+			}
+			root := m.inodeKey(TrashInode)
+			mem := m.client
+			m.client = &attrReadErrorClient{mem, string(root)}
+			failed()
+			m.client = mem
+			if tc.unlink {
+				saved, err := m.get(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.deleteKeys(root); err != nil {
+					t.Fatal(err)
+				}
+				failed()
+				if err := m.setValue(root, []byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				failed()
+				if err := m.setValue(root, saved); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Check(ctx, "/", opt); err != nil {
+				t.Fatal(err)
+			}
+			verify()
+			if v, err := m.get(key); err != nil || len(v) != 0 {
+				t.Fatalf("calibration remains: %x err=%v", v, err)
+			}
+		})
+	}
+}
+
+func TestStatsFlushCalibrationDetachedClone(t *testing.T) {
+	_, m := newStatsFlushTestMeta(t, DefaultConf())
+	ctx := Background()
+	const ino Ino = 889
+	if st := m.doCloneEntry(ctx, RootInode, RootInode, "clone", ino, new(Attr), 0, 0, true); st != 0 {
+		t.Fatal(st)
+	}
+	m.updateStats(4096, 1)
+	m.FlushSession()
+	key := m.statsCalibrationKey(1, usedSpace, 1)
+	if err := m.setValue(key, packStatsCalibration(4096, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	opt := &CheckOpt{Repair: true, Recursive: true, SyncDirStat: true}
+	if err := m.Check(ctx, "/", opt); err == nil {
+		t.Fatal("detached clone omitted")
+	}
+	if v, err := m.get(key); err != nil || len(v) == 0 {
+		t.Fatalf("lost calibration: %v", err)
+	}
+	if n, err := m.getCounter(usedSpace); err != nil || n != 4096 {
+		t.Fatalf("usage=%d err=%v", n, err)
+	}
+	if st := m.doAttachDirNode(ctx, RootInode, ino, "clone"); st != 0 {
+		t.Fatal(st)
+	}
+	if err := m.Check(ctx, "/", opt); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := m.get(key); err != nil || len(v) != 0 {
+		t.Fatalf("calibration remains: %x err=%v", v, err)
+	}
+}
