@@ -4054,7 +4054,7 @@ func (m *kvMeta) doLink(ctx Context, inode, parent Ino, name string, attr *Attr)
 	}, parent))
 }
 
-func (m *kvMeta) fillAttr(entries []*Entry) (err error) {
+func (m *kvMeta) fillAttr(entries []*Entry, strict bool) (err error) {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -4070,9 +4070,23 @@ func (m *kvMeta) fillAttr(entries []*Entry) (err error) {
 	if err != nil {
 		return err
 	}
+	if strict && len(rs) != len(entries) {
+		return syscall.EIO
+	}
 	for j, re := range rs {
+		if strict && re == nil {
+			logger.Errorf("Missing attributes for inode %d during recount", entries[j].Inode)
+			return syscall.EIO
+		}
 		if re != nil {
+			if len(re) < 63 {
+				return syscall.EIO
+			}
+			typ := entries[j].Attr.Typ
 			m.parseAttr(re, entries[j].Attr)
+			if strict && entries[j].Attr.Typ != typ {
+				return syscall.EIO
+			}
 			// If `readdirplus` returns complete attributes, kernel may not invoke `GetAttr`. Therefore, we must also validate chunk cache here to prevent stale cache, which may lead to data corruption.
 			m.of.Update(entries[j].Inode, entries[j].Attr)
 		}
@@ -4086,8 +4100,12 @@ func (m *kvMeta) doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*Entry
 	if err != nil {
 		return errno(err)
 	}
+	strict := ctx.Value(volumeRecountKey{}) != nil
 	prefix := len(m.entryKey(inode, ""))
 	for name, buf := range vals {
+		if len(buf) < 9 || (strict && len(name) == prefix) {
+			return syscall.EIO
+		}
 		typ, ino := m.parseEntry(buf)
 		if len(name) == prefix {
 			logger.Errorf("Corrupt entry with empty name: inode %d parent %d", ino, inode)
@@ -4107,18 +4125,19 @@ func (m *kvMeta) doReaddir(ctx Context, inode Ino, plus uint8, entries *[]*Entry
 		batchSize := 4096
 		nEntries := len(*entries)
 		if nEntries <= batchSize {
-			err = m.fillAttr(*entries)
+			err = m.fillAttr(*entries, strict)
 		} else {
 			indexCh := make(chan []*Entry, 10)
 			var wg sync.WaitGroup
+			var firstError sync.Once
 			for i := 0; i < 2; i++ {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
 					for es := range indexCh {
-						if e := m.fillAttr(es); e != nil {
-							err = e
-							break
+						if e := m.fillAttr(es, strict); e != nil {
+							// Keep draining batches so a failed read cannot strand the sender.
+							firstError.Do(func() { err = e })
 						}
 					}
 				}()
@@ -4237,6 +4256,9 @@ func (m *kvMeta) doList(ctx Context, inode Ino) ([]*slice, syscall.Errno) {
 	for _, v := range vals {
 		ss := readSliceBuf(v)
 		if ss == nil {
+			if ctx.Value(volumeRecountKey{}) != nil {
+				return nil, syscall.EIO
+			}
 			continue
 		}
 		slices = append(slices, ss...)
@@ -4526,6 +4548,9 @@ func (m *kvMeta) doGetDirStat(ctx Context, ino Ino, trySync bool) (*dirStat, sys
 		return nil, errno(err)
 	}
 	if rawStat != nil {
+		if len(rawStat) < 24 {
+			return nil, syscall.EIO
+		}
 		return m.parseDirStat(rawStat), 0
 	}
 	if trySync {
@@ -6694,7 +6719,7 @@ func (m *kvMeta) getDirFetcher() dirFetcher {
 		}
 
 		if plus {
-			if err = m.fillAttr(entries); err != nil {
+			if err = m.fillAttr(entries, false); err != nil {
 				return nil, nil, err
 			}
 		}

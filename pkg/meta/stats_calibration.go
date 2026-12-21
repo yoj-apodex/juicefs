@@ -114,6 +114,10 @@ func (m *kvMeta) refreshStatsCalibrationPending(ctx Context) error {
 	return nil
 }
 
+// Only a complete offline recount requires a stable tree. Ordinary
+// directory reads and partial fsck still tolerate concurrent unlinks.
+type volumeRecountKey struct{}
+
 // Check acknowledges only known records observed before a complete volume
 // recount. Records added or changed during repair still need investigation.
 func (m *kvMeta) Check(ctx Context, path string, opt *CheckOpt) error {
@@ -136,7 +140,14 @@ func (m *kvMeta) Check(ctx Context, path string, opt *CheckOpt) error {
 	if err != nil {
 		return fmt.Errorf("snapshot stats recalibrations: %w", err)
 	}
-	if err := m.baseMeta.Check(ctx, path, opt); err != nil {
+	// Slices is both the output and the visited set. A retry must not
+	// skip reads completed during an earlier, incomplete walk.
+	if opt.Slices == nil {
+		opt.Slices = make(map[Ino][]Slice)
+	} else {
+		clear(opt.Slices)
+	}
+	if err := m.baseMeta.Check(ctx.WithValue(volumeRecountKey{}, true), path, opt); err != nil {
 		return err
 	}
 	keys := mapSortedKeys(snapshot)

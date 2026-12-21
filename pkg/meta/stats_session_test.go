@@ -224,3 +224,111 @@ func TestStatsFlushCalibrationPartialRepairPreservesCounters(t *testing.T) {
 		t.Fatalf("nonrecursive repair changed usage: %d err=%v", n, err)
 	}
 }
+
+func TestStatsFlushCalibrationDanglingEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parent Ino
+		typ    uint8
+	}{
+		{"file", RootInode, TypeFile},
+		{"directory", RootInode, TypeDirectory},
+		{"trash file", TrashInode, TypeFile},
+		{"trash directory", TrashInode, TypeDirectory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, m := newStatsFlushTestMeta(t, DefaultConf())
+			if tc.parent == TrashInode {
+				if err := m.Init(&Format{Name: "test", DirStats: true, TrashDays: 1}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const ino Ino = 889
+			first := m.statsCalibrationKey(1, usedSpace, 1)
+			entry := m.entryKey(tc.parent, "dangling")
+			if err := m.txn(Background(), func(tx *kvTxn) error {
+				tx.set(first, packStatsCalibration(8192, 1, 1))
+				tx.set(entry, m.packEntry(tc.typ, ino))
+				tx.set(m.counterKey(usedSpace), packCounter(8192))
+				tx.set(m.counterKey(totalInodes), packCounter(1))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// An ordinary readdirplus can still race unlink.
+			var entries []*Entry
+			if st := m.doReaddir(Background(), tc.parent, 1, &entries, -1); st != 0 || len(entries) != 1 || entries[0].Attr.Full {
+				t.Fatalf("ordinary readdir: %v %v", entries, st)
+			}
+			opt := &CheckOpt{Repair: true, Recursive: true, SyncDirStat: true, Slices: map[Ino][]Slice{}}
+			checkFailure := func() {
+				t.Helper()
+				if err := m.Check(Background(), "/", opt); err == nil {
+					t.Fatal("incomplete recount succeeded")
+				}
+				if v, err := m.get(first); err != nil || len(v) == 0 {
+					t.Fatalf("missing calibration: %v", err)
+				}
+				for name, want := range map[string]int64{usedSpace: 8192, totalInodes: 1} {
+					if n, err := m.getCounter(name); err != nil || n != want {
+						t.Fatalf("%s=%d err=%v, want %d", name, n, err, want)
+					}
+				}
+			}
+			checkFailure()
+			set := func(key, val []byte) {
+				t.Helper()
+				if err := m.setValue(key, val); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set(m.inodeKey(ino), []byte{1})
+			checkFailure()
+			set(m.inodeKey(ino), m.marshal(&Attr{Typ: tc.typ, Length: 8192, Nlink: 2, Parent: tc.parent}))
+			set(entry, []byte{1})
+			checkFailure()
+			set(entry, m.packEntry(TypeSymlink, ino))
+			checkFailure()
+			set(entry, m.packEntry(tc.typ, ino))
+			root := m.inodeKey(tc.parent)
+			saved, err := m.get(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.deleteKeys(root); err != nil {
+				t.Fatal(err)
+			}
+			checkFailure()
+			set(root, saved)
+			if tc.parent == RootInode && tc.typ == TypeFile {
+				stat := m.dirStatKey(RootInode)
+				set(stat, []byte{1})
+				checkFailure()
+				if err := m.deleteKeys(stat); err != nil {
+					t.Fatal(err)
+				}
+				key := m.chunkKey(ino, 0)
+				set(key, []byte{1})
+				checkFailure()
+				checkFailure() // Retrying with the same CheckOpt must read the bad slice again.
+				if err := m.deleteKeys(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Check(Background(), "/", opt); err != nil {
+				t.Fatal(err)
+			}
+			if v, err := m.get(first); err != nil || len(v) != 0 {
+				t.Fatalf("calibration remains after retry: %x err=%v", v, err)
+			}
+			want := int64(8192)
+			if tc.typ == TypeDirectory {
+				want = 4096
+			}
+			if n, err := m.getCounter(usedSpace); err != nil || n != want {
+				t.Fatalf("retry: usedSpace=%d err=%v, want %d", n, err, want)
+			}
+		})
+	}
+}

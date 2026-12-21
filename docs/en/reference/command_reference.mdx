@@ -396,6 +396,8 @@ Stop writers, drain pending client updates and back up metadata. Then run a comp
 juicefs fsck META-URL --path / --recursive --repair --sync-dir-stat
 ```
 
+If directory entries or inode attributes are incomplete, the recount fails and retains the volume counters and XFD records. Resolve the metadata errors and repeat the complete recount before resuming writes.
+
 A successful metadata recount removes recognized XFD records whose keys and values match the snapshot taken before the walk. New, modified or unknown records remain pending. Check the next scan for outstanding records. Investigate any remaining errors before resuming writes. Never add a recorded delta manually, since it may already have committed.
 
 ### `juicefs restore` <VersionAdd>1.1</VersionAdd> {#restore}

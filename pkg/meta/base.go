@@ -2823,7 +2823,7 @@ func (m *baseMeta) walk(ctx Context, inode Ino, p string, attr *Attr, walkFn met
 	}
 	var entries []*Entry
 	st := m.en.doReaddir(ctx, inode, 1, &entries, -1)
-	if st != 0 && st != syscall.ENOENT {
+	if st != 0 && (st != syscall.ENOENT || ctx.Value(volumeRecountKey{}) != nil) {
 		logger.Errorf("list %s: %s", p, st)
 		return st
 	}
@@ -2846,7 +2846,16 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 	var inode = RootInode
 	var parent = RootInode
 	attr.Typ = TypeDirectory
-	if fpath == "/" {
+	strict := ctx.Value(volumeRecountKey{}) != nil
+	if strict {
+		// GetAttr may return a cached or synthetic root on backend failure.
+		if st := m.en.doGetAttr(ctx, RootInode, &attr); st != 0 {
+			return st
+		}
+		if !attr.Full || attr.Typ != TypeDirectory {
+			return syscall.EIO
+		}
+	} else if fpath == "/" {
 		if st := m.GetAttr(ctx, inode, &attr); st != 0 && st != syscall.ENOENT {
 			logger.Errorf("GetAttr inode %d: %s", inode, st)
 			return st
@@ -2876,6 +2885,19 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		attr.Parent = parent
 	}
 
+	format, err := m.Load(false)
+	if err != nil {
+		return errors.Wrap(err, "load meta format")
+	}
+	trashAttr := Attr{Typ: TypeDirectory}
+	if strict && format.TrashDays > 0 {
+		if st := m.en.doGetAttr(ctx, TrashInode, &trashAttr); st != 0 {
+			return st
+		}
+		if !trashAttr.Full || trashAttr.Typ != TypeDirectory {
+			return syscall.EIO
+		}
+	}
 	progress := utils.NewProgress(false)
 	defer progress.Done()
 	nodeBar := progress.AddCountBar("Checked nodes", 0)
@@ -2921,8 +2943,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 				walkError = true
 				logger.Errorf("Walk %s: %s", fpath, st)
 			}
-			if needSyncVolumeStat && m.getFormat().TrashDays > 0 {
-				trashAttr := Attr{Typ: TypeDirectory}
+			if needSyncVolumeStat && format.TrashDays > 0 {
 				if st := m.walk(ctx, TrashInode, "/.trash", &trashAttr, func(_ Context, ino Ino, _ string, a *Attr) {
 					recordStat(ino, a)
 				}); st != 0 {
@@ -2937,10 +2958,6 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		nodeBar.SetTotal(count)
 	}()
 
-	format, err := m.Load(false)
-	if err != nil {
-		return errors.Wrap(err, "load meta format")
-	}
 	if opt.SyncDirStat && !format.DirStats {
 		logger.Warn("dir stats is disabled, flag '--sync-dir-stat' will be ignored")
 	}
@@ -2955,6 +2972,9 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 		lock.Unlock()
 		rawSlices, st := m.en.doList(ctx, inode)
 		if st != 0 {
+			if strict {
+				hasError.Store(true)
+			}
 			logger.Errorf("dolist %s: %s", path, st)
 			return
 		}
@@ -2991,7 +3011,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 				var attrBroken, statBroken bool
 				if attr.Full {
 					nlink, st := m.countDirNlink(ctx, inode)
-					if st == syscall.ENOENT {
+					if st == syscall.ENOENT && !strict {
 						continue
 					}
 					if st != 0 {
@@ -3020,7 +3040,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 							attr.Ctime = now
 							attr.Length = 4 << 10
 						}
-						if st1 := m.en.doRepair(ctx, inode, attr); st1 == 0 || st1 == syscall.ENOENT {
+						if st1 := m.en.doRepair(ctx, inode, attr); st1 == 0 || (!strict && st1 == syscall.ENOENT) {
 							logger.Debugf("Path %s (inode %d) is successfully repaired", path, inode)
 						} else {
 							hasError.Store(true)
@@ -3034,7 +3054,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 
 				if format.DirStats {
 					stat, st := m.en.doGetDirStat(ctx, inode, false)
-					if st == syscall.ENOENT {
+					if st == syscall.ENOENT && !strict {
 						continue
 					}
 					if st != 0 {
@@ -3062,7 +3082,7 @@ func (m *baseMeta) Check(ctx Context, fpath string, opt *CheckOpt) error {
 
 					if opt.Repair {
 						if statBroken || opt.SyncDirStat {
-							if _, st := m.en.doSyncDirStat(ctx, inode); st == 0 || st == syscall.ENOENT {
+							if _, st := m.en.doSyncDirStat(ctx, inode); st == 0 || (!strict && st == syscall.ENOENT) {
 								logger.Debugf("Stat of path %s (inode %d) is successfully synced", path, inode)
 							} else {
 								hasError.Store(true)

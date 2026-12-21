@@ -393,6 +393,8 @@ juicefs fsck redis://localhost
 juicefs fsck META-URL --path / --recursive --repair --sync-dir-stat
 ```
 
+如果目录项或 inode 属性不完整，重算会失败，原卷计数和 XFD 记录会保留。请先排查并修复元数据错误，重新完成全卷统计后再恢复写入。
+
 元数据重新统计成功后，系统只清除格式已知且键和值均与遍历前快照一致的 XFD 记录。新增、发生变化或格式未知的记录会保留。请检查下一次扫描结果，在恢复写入前排查剩余错误。计数更新可能已提交，请勿手动叠加记录中的增量。
 
 ### `juicefs restore` <VersionAdd>1.1</VersionAdd> {#restore}
